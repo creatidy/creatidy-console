@@ -1187,6 +1187,41 @@ it.skipIf(!existsSync(chrome))(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
       const readsBeforeClosure = snapshotReads;
+      for (const moveFocus of [false, true]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const heldReturn = async (route) => {
+          started.resolve();
+          await release.promise;
+          await route.fallback();
+        };
+        await lineage.focus();
+        await switchVisibility("hidden");
+        await lineage.waitFor({ state: "detached" });
+        await page.route(sessionCheckPath, heldReturn);
+        const resumed = page.waitForResponse(`${origin}${sessionCheckUrl}`);
+        try {
+          await switchVisibility("visible");
+          await started.promise;
+          expect(await lineage.count()).toBe(0);
+          expect(await hasFocus(initialRead)).toBe(false);
+          if (moveFocus) await previousPages.focus();
+        } finally {
+          release.resolve();
+        }
+        await resumed;
+        await page.unroute(sessionCheckPath, heldReturn);
+        if (moveFocus) expect(await hasFocus(previousPages)).toBe(true);
+        else {
+          await expect
+            .poll(() => hasFocus(initialRead), { timeout: 2000 })
+            .toBe(true);
+        }
+        expect(snapshotReads).toBe(readsBeforeClosure + Number(moveFocus));
+        await initialRead.press("Enter");
+        await lineage.waitFor();
+      }
+      await lineage.press("Enter");
       expect(await hasFocus(lineage)).toBe(true);
       snapshotStatus = "disconnected";
       await page.clock.fastForward(10000);
@@ -1195,13 +1230,13 @@ it.skipIf(!existsSync(chrome))(
       );
       await unavailable.waitFor({ timeout: 3000 });
       expect(await page.getByText("Sampled work units").count()).toBe(0);
-      expect(snapshotReads).toBe(readsBeforeClosure);
+      expect(snapshotReads).toBe(readsBeforeClosure + 2);
       expect(
         await hasFocus(page.getByRole("button", { name: "Read snapshot" })),
       ).toBe(true);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await unavailable.waitFor();
-      expect(snapshotReads).toBe(readsBeforeClosure + 1);
+      expect(snapshotReads).toBe(readsBeforeClosure + 3);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(await unavailable.isVisible()).toBe(true);
@@ -1479,6 +1514,54 @@ it.skipIf(!existsSync(chrome))(
       expect(
         await page.getByText(/Effective host policy is unknown/).count(),
       ).toBe(1);
+      const scopeControl = page.getByRole("button", {
+        name: "Inspect approval scope",
+      });
+      const scopeStarted = Promise.withResolvers();
+      const releaseScope = Promise.withResolvers();
+      const heldScope = async (route) => {
+        scopeStarted.resolve();
+        await releaseScope.promise;
+        await route
+          .fulfill({
+            json: {
+              status: "connected",
+              scope: hostile,
+              digest: "b".repeat(64),
+              proposalDigest: "a".repeat(64),
+              text: "discarded scope response",
+            },
+          })
+          .catch(() => {});
+      };
+      await page.route("**/api/kernel/approval-scope", heldScope);
+      try {
+        await scopeControl.press("Enter");
+        await scopeStarted.promise;
+        await page.getByText("Reading approval scope.").waitFor();
+        const cancelled = page.waitForEvent(
+          "requestfailed",
+          (request) => request.url() === `${origin}/api/kernel/approval-scope`,
+        );
+        // A visible reconciliation uses the same cached authorization check as
+        // the timer, without racing the scope request's own read deadline.
+        await switchVisibility("visible");
+        await cancelled;
+        await scopeControl.waitFor();
+        expect(await hasFocus(scopeControl)).toBe(true);
+        expect(await page.getByText("Reading approval scope.").count()).toBe(0);
+        expect(
+          await page
+            .getByText("Approval scope read interrupted. Inspect it again.")
+            .count(),
+        ).toBe(1);
+        expect(await page.getByText("discarded scope response").count()).toBe(
+          0,
+        );
+      } finally {
+        releaseScope.resolve();
+        await page.unroute("**/api/kernel/approval-scope", heldScope);
+      }
       await page.route("**/api/kernel/approval-scope", (route) =>
         route.fulfill({
           json: {

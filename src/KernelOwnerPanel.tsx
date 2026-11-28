@@ -45,6 +45,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
     const hide = () => {
       scopeGeneration.current++;
       scopeRequest.current?.abort();
+      scopeRequest.current = undefined;
       setApprovalScope(undefined);
       setScopeStatus("");
     };
@@ -61,7 +62,11 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
   useEffect(() => {
     if (!visible || status !== "connected") {
       scopeGeneration.current++;
-      scopeRequest.current?.abort();
+      if (scopeRequest.current) {
+        scopeRequest.current.abort();
+        scopeRequest.current = undefined;
+        setScopeStatus("Approval scope read interrupted. Inspect it again.");
+      }
     }
     if (status !== "connected") {
       setApprovalScope(undefined);
@@ -140,6 +145,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
         );
     } finally {
       clearTimeout(timer);
+      if (scopeRequest.current === controller) scopeRequest.current = undefined;
     }
   }
 

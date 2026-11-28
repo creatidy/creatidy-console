@@ -48,6 +48,10 @@ export default function KernelSnapshotPanel({
   const readButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    let restoreOnReturn = false;
+    const forgetFocus = () => {
+      restoreOnReturn = false;
+    };
     const hide = () => {
       generation.current++;
       active.current?.abort();
@@ -91,6 +95,16 @@ export default function KernelSnapshotPanel({
         } else {
           const session = response.ok ? await response.json() : null;
           if (current !== generation.current) return;
+          if (
+            restoreOnReturn &&
+            !controller.signal.aborted &&
+            session?.authenticated === true &&
+            document.visibilityState === "visible"
+          ) {
+            forgetFocus();
+            if (document.activeElement === document.body)
+              readButton.current?.focus();
+          }
           if (controller.signal.aborted || session?.authenticated !== true) {
             unconfirmed();
           } else if (unavailableStatus(session.snapshotStatus)) {
@@ -118,6 +132,8 @@ export default function KernelSnapshotPanel({
     const visibility = () => {
       if (document.visibilityState === "visible") void check();
       else {
+        if (lineage.current?.contains(document.activeElement))
+          restoreOnReturn = true;
         if (
           hasSnapshot.current ||
           (active.current && active.current !== checking)
@@ -126,10 +142,12 @@ export default function KernelSnapshotPanel({
         hide();
       }
     };
+    document.addEventListener("focusin", forgetFocus);
     document.addEventListener("visibilitychange", visibility);
     const timer = setInterval(check, 10000);
     return () => {
       clearInterval(timer);
+      document.removeEventListener("focusin", forgetFocus);
       document.removeEventListener("visibilitychange", visibility);
       hide();
     };
