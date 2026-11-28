@@ -19,6 +19,7 @@ const checkingReceipt =
   "Checking the exact original command on its original channel.";
 const unknownCheckOutcome =
   "The outcome remains unknown; do not issue a new command blindly.";
+const emptyHistoryMessage = "No command entries are retained in this history.";
 const submittingApproval =
   "Submitting approval; a lost reply cannot prove its outcome.";
 const interruptedApproval =
@@ -565,6 +566,7 @@ function KernelApprovalPanel({
     const timer = setTimeout(async () => {
       historyNavigation.remember();
       setHistoryVisible(false);
+      setHistoryMessage("");
       deadline = setTimeout(() => {
         controller.abort();
         unavailable();
@@ -918,7 +920,7 @@ function KernelApprovalPanel({
       setHistoryVisible(true);
       setHistoryMessage(
         commands.length === 0
-          ? "No command entries are retained in this history."
+          ? emptyHistoryMessage
           : "Command history is local evidence, not proof of current authority or effects.",
       );
     } catch {
@@ -995,13 +997,14 @@ function KernelApprovalPanel({
     <>
       <p role="status">
         {review
-          ? visible
-            ? "Review these exact values before confirming. The producer may refuse stale or unauthorized requests."
-            : proposalCheckFailed
-              ? "Approval review hidden because the session could not be confirmed. Retry Kernel proposal to check again."
-              : "Approval review prepared. Waiting for the session check before showing the values."
+          ? proposalCheckFailed
+            ? "Approval review hidden because the session could not be confirmed. Retry Kernel proposal to check again."
+            : "Approval review prepared."
           : preparationMessage}
       </p>
+      {review && !visible && !proposalCheckFailed && (
+        <p>Waiting for the session check before showing the values.</p>
+      )}
       <section aria-label="Review approval" hidden={!visible}>
         <h3>Review approval</h3>
         <p id="kernel-approval-expiry-format">
@@ -1048,6 +1051,10 @@ function KernelApprovalPanel({
         </button>
         {review && visible && (
           <>
+            <p>
+              Review these exact values before confirming. The producer may
+              refuse stale or unauthorized requests.
+            </p>
             <p>Bound program: {scope}</p>
             <p>
               Observed revision: {review.revision} ({review.status})
@@ -1114,7 +1121,22 @@ function KernelApprovalPanel({
             {message}
           </span>
         </p>
-        <p role="status">{historyMessage}</p>
+        <p role="status">
+          {historyMessage === emptyHistoryMessage && !historyVisible
+            ? ""
+            : historyMessage}
+        </p>
+        {history && !historyVisible && (
+          <p>
+            Command history is temporarily hidden while Console checks the
+            session.
+          </p>
+        )}
+        {history?.length === 0 &&
+          historyVisible &&
+          historyMessage !== emptyHistoryMessage && (
+            <p>{emptyHistoryMessage}</p>
+          )}
         {history && historyVisible && history.length > 0 && (
           <ul>
             {history.map((entry) => (

@@ -2008,6 +2008,36 @@ it.skipIf(!existsSync(chrome))(
       });
       await reviewInstruction.waitFor();
       expect(await confirmApproval.count()).toBe(1);
+      const reviewStatus = page.getByRole("status").filter({
+        hasText: /Approval review prepared|Review these exact values/,
+      });
+      const readyStatus = await reviewStatus.textContent();
+      for (const _ of [1, 2]) {
+        const pollStarted = Promise.withResolvers();
+        const releasePoll = Promise.withResolvers();
+        const holdPoll = async (route) => {
+          pollStarted.resolve();
+          await releasePoll.promise;
+          await route.fallback();
+        };
+        await page.route("**/api/kernel/session-check", holdPoll);
+        try {
+          await page.clock.fastForward(10000);
+          await pollStarted.promise;
+          await page
+            .getByText(
+              /Waiting for the session check before showing the values/,
+            )
+            .waitFor();
+          expect(await reviewStatus.textContent()).toBe(readyStatus);
+          expect(await confirmApproval.count()).toBe(0);
+        } finally {
+          releasePoll.resolve();
+          await page.unroute("**/api/kernel/session-check", holdPoll);
+        }
+        await confirmApproval.waitFor();
+        expect(await reviewStatus.textContent()).toBe(readyStatus);
+      }
       const holdPreparedCheck = Promise.withResolvers();
       const releasePreparedCheck = Promise.withResolvers();
       const failedPreparedCheck = async (route) => {
@@ -2291,6 +2321,45 @@ it.skipIf(!existsSync(chrome))(
           .count(),
       ).toBe(0);
       await page.unroute("**/api/kernel/owner-journal", emptyJournal);
+      for (const failEmptyCheck of [false, true]) {
+        const emptyCheckHeld = Promise.withResolvers();
+        const releaseEmptyCheck = Promise.withResolvers();
+        let checks = 0;
+        const checkEmptyHistory = async (route) => {
+          if (++checks === 1) return route.fallback();
+          emptyCheckHeld.resolve();
+          await releaseEmptyCheck.promise;
+          if (failEmptyCheck) await route.abort("failed");
+          else await route.fallback();
+        };
+        await page.route("**/api/kernel/session-check", checkEmptyHistory);
+        try {
+          await page.clock.fastForward(10000);
+          await emptyCheckHeld.promise;
+          expect(await emptyHistory.count()).toBe(0);
+          expect(
+            await page
+              .getByText(
+                "Command history is temporarily hidden while Console checks the session.",
+              )
+              .count(),
+          ).toBe(1);
+          await assertKnownRefusal();
+        } finally {
+          releaseEmptyCheck.resolve();
+          await page.unroute("**/api/kernel/session-check", checkEmptyHistory);
+        }
+        if (failEmptyCheck) {
+          await page
+            .getByText(
+              "Command history unavailable. Inspect command history again.",
+            )
+            .waitFor();
+          expect(await emptyHistory.count()).toBe(0);
+        } else {
+          await emptyHistory.waitFor();
+        }
+      }
       omitCheckedCommand = true;
       await journal.press("Enter");
       await page.getByText(/command different-synthetic-command/).waitFor();
