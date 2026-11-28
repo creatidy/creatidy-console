@@ -1930,17 +1930,59 @@ it.skipIf(!existsSync(chrome))(
       const receiptNotice = page
         .getByRole("status")
         .filter({ hasText: "A historical receipt was returned" });
-      expect(await receiptNotice.textContent()).toContain(
-        'Previous outcome check for command "synthetic-command"',
+      const outcomeSubject = page.locator("#kernel-outcome-subject");
+      const receiptStatusText = await receiptNotice.textContent();
+      expect(receiptStatusText).toContain("Previous outcome check:");
+      expect(await receiptNotice.getAttribute("aria-describedby")).toBe(
+        "kernel-outcome-subject",
       );
-      expect(await receiptNotice.textContent()).not.toContain(
-        "different-synthetic-command",
+      expect(await outcomeSubject.locator("code").textContent()).toBe(
+        '"synthetic-command"',
       );
+      const historyOnlyStarted = Promise.withResolvers();
+      const releaseHistoryOnly = Promise.withResolvers();
+      let reconcilingChecks = 0;
+      const holdHistoryOnly = async (route) => {
+        // The proposal check dispatched first succeeds; the history check
+        // stays pending, so only the history authorization is unsettled.
+        if (++reconcilingChecks === 1) return route.fallback();
+        historyOnlyStarted.resolve();
+        await releaseHistoryOnly.promise;
+        await route.fallback();
+      };
+      await page.route("**/api/kernel/session-check", holdHistoryOnly);
+      try {
+        await page.clock.fastForward(10000);
+        await historyOnlyStarted.promise;
+        await page
+          .getByText(/command different-synthetic-command/)
+          .waitFor({ state: "detached" });
+        await scopeControl.waitFor();
+        expect(await outcomeSubject.count()).toBe(0);
+        expect(await receiptNotice.textContent()).toBe(receiptStatusText);
+      } finally {
+        releaseHistoryOnly.resolve();
+        await page.unroute("**/api/kernel/session-check", holdHistoryOnly);
+      }
+      await page.getByText(/command different-synthetic-command/).waitFor();
       await switchVisibility("hidden");
       await page
         .getByText(/command different-synthetic-command/)
         .waitFor({ state: "detached" });
-      expect(await receiptNotice.locator("code").count()).toBe(0);
+      expect(await outcomeSubject.count()).toBe(0);
+      await switchVisibility("visible");
+      await scopeControl.waitFor();
+      expect(await outcomeSubject.count()).toBe(0);
+      expect(await receiptNotice.textContent()).toBe(receiptStatusText);
+      await journal.press("Enter");
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      expect(await outcomeSubject.locator("code").textContent()).toBe(
+        '"synthetic-command"',
+      );
+      expect(await receiptNotice.getAttribute("aria-describedby")).toBe(
+        "kernel-outcome-subject",
+      );
+      await switchVisibility("hidden");
       await switchVisibility("visible");
       await page.clock.fastForward(10000);
       await page

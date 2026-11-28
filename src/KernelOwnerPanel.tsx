@@ -917,6 +917,12 @@ function KernelApprovalPanel({
     }
   }
 
+  const visibleCheckedCommand =
+    historyVisible &&
+    history?.some((entry) => entry.commandId === checkedCommand)
+      ? checkedCommand
+      : undefined;
+
   return (
     <>
       <section aria-label="Review approval" hidden={!visible}>
@@ -1002,22 +1008,27 @@ function KernelApprovalPanel({
         >
           Inspect command history
         </button>
-        <p role="status">
-          {message && checkedCommand !== undefined && (
-            <>
-              {isCheckingOutcome(message)
-                ? "Outcome check"
-                : "Previous outcome check"}
-              {(visible || historyVisible) && (
-                <>
-                  {" "}
-                  for command <code>{JSON.stringify(checkedCommand)}</code>
-                </>
-              )}
-              {": "}
-            </>
+        <p>
+          {visibleCheckedCommand !== undefined && (
+            <span id="kernel-outcome-subject">
+              Command <code>{JSON.stringify(visibleCheckedCommand)}</code>.{" "}
+            </span>
           )}
-          {message}
+          <span
+            role="status"
+            aria-describedby={
+              visibleCheckedCommand !== undefined
+                ? "kernel-outcome-subject"
+                : undefined
+            }
+          >
+            {message &&
+              checkedCommand !== undefined &&
+              (isCheckingOutcome(message)
+                ? "Outcome check: "
+                : "Previous outcome check: ")}
+            {message}
+          </span>
         </p>
         <p role="status">{historyMessage}</p>
         {history && historyVisible && (
