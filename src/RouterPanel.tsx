@@ -149,6 +149,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
         uncertainObservation.current = null;
       const refreshUnconfirmed =
         next.status === "connected" && uncertainObservation.current !== null;
+      navigation.remember();
       setView({
         ...next,
         refreshUnconfirmed,
@@ -164,6 +165,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       );
     } catch {
       if (applicable()) {
+        navigation.remember();
         setView(null);
         setReadFailed(true);
         announce("Router status unavailable. Check the Console connection.");

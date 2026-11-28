@@ -2746,11 +2746,12 @@ it.skipIf(!existsSync(chrome))(
           await route.abort("failed");
         };
         await page.route("**/api/router", failRouterCheck);
-        await routerObservation.focus();
+        await refreshControl.focus();
         try {
           await page.clock.fastForward(10000);
           await routerCheckStarted.promise;
-          await routerObservation.waitFor({ state: "detached" });
+          await routerObservation.focus();
+          expect(await hasFocus(routerObservation)).toBe(true);
           if (moveFocus) await previousPages.focus();
         } finally {
           releaseRouterCheck.resolve();
