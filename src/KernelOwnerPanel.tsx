@@ -432,6 +432,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       <p role="status">{scopeStatus}</p>
       <KernelApprovalPanel
         visible={!!proposal && canApprove && visible && status === "connected"}
+        proposalCheckFailed={status === "disconnected" && !retrying}
         scope={proposal?.scope ?? ""}
         proposalDigest={proposal?.digest ?? ""}
         expired={expired}
@@ -468,11 +469,13 @@ type HistoryEntry = {
 
 function KernelApprovalPanel({
   visible,
+  proposalCheckFailed,
   scope,
   proposalDigest,
   expired,
 }: {
   visible: boolean;
+  proposalCheckFailed: boolean;
   scope: string;
   proposalDigest: string;
   expired: () => void;
@@ -914,7 +917,9 @@ function KernelApprovalPanel({
       setHistory(commands);
       setHistoryVisible(true);
       setHistoryMessage(
-        "Command history is local evidence, not proof of current authority or effects.",
+        commands.length === 0
+          ? "No command entries are retained in this history."
+          : "Command history is local evidence, not proof of current authority or effects.",
       );
     } catch {
       if (current === generation.current)
@@ -992,7 +997,9 @@ function KernelApprovalPanel({
         {review
           ? visible
             ? "Review these exact values before confirming. The producer may refuse stale or unauthorized requests."
-            : "Approval review prepared. Waiting for the session check before showing the values."
+            : proposalCheckFailed
+              ? "Approval review hidden because the session could not be confirmed. Retry Kernel proposal to check again."
+              : "Approval review prepared. Waiting for the session check before showing the values."
           : preparationMessage}
       </p>
       <section aria-label="Review approval" hidden={!visible}>
@@ -1039,7 +1046,7 @@ function KernelApprovalPanel({
         >
           Review exact approval
         </button>
-        {review && (
+        {review && visible && (
           <>
             <p>Bound program: {scope}</p>
             <p>
@@ -1108,7 +1115,7 @@ function KernelApprovalPanel({
           </span>
         </p>
         <p role="status">{historyMessage}</p>
-        {history && historyVisible && (
+        {history && historyVisible && history.length > 0 && (
           <ul>
             {history.map((entry) => (
               <li key={entry.commandId}>

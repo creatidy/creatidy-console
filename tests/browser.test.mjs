@@ -2008,6 +2008,45 @@ it.skipIf(!existsSync(chrome))(
       });
       await reviewInstruction.waitFor();
       expect(await confirmApproval.count()).toBe(1);
+      const holdPreparedCheck = Promise.withResolvers();
+      const releasePreparedCheck = Promise.withResolvers();
+      const failedPreparedCheck = async (route) => {
+        holdPreparedCheck.resolve();
+        await releasePreparedCheck.promise;
+        await route.abort("failed");
+      };
+      await page.route("**/api/kernel/session-check", failedPreparedCheck);
+      try {
+        await switchVisibility("visible");
+        await holdPreparedCheck.promise;
+        await page
+          .getByText(/Waiting for the session check before showing the values/)
+          .waitFor();
+        expect(await confirmApproval.count()).toBe(0);
+      } finally {
+        releasePreparedCheck.resolve();
+      }
+      const recoverPrepared = page.getByRole("button", {
+        name: "Retry Kernel proposal",
+      });
+      await recoverPrepared.waitFor();
+      expect(
+        await page
+          .getByText(/Waiting for the session check before showing the values/)
+          .count(),
+      ).toBe(0);
+      expect(
+        await page
+          .getByText(
+            /Approval review hidden because the session could not be confirmed/,
+          )
+          .count(),
+      ).toBe(1);
+      expect(await confirmApproval.count()).toBe(0);
+      await page.unroute("**/api/kernel/session-check", failedPreparedCheck);
+      await recoverPrepared.press("Enter");
+      await reviewInstruction.waitFor();
+      expect(await confirmApproval.count()).toBe(1);
       await journal.press("Enter");
       await receiptControl.waitFor();
       expect(await confirmApproval.count()).toBe(0);
@@ -2231,6 +2270,27 @@ it.skipIf(!existsSync(chrome))(
       await assertKnownRefusal();
       expect(await outcomeSubject.count()).toBe(0);
       await page.unroute("**/api/kernel/owner-journal", failedJournal);
+      const emptyJournal = (route) =>
+        route.fulfill({ json: { status: "available", commands: [] } });
+      await page.route("**/api/kernel/owner-journal", emptyJournal);
+      const emptyHistory = page.getByText(
+        "No command entries are retained in this history.",
+        { exact: true },
+      );
+      await journal.press("Enter");
+      await page
+        .getByText(
+          /Command history is local evidence|No command entries are retained/,
+        )
+        .waitFor();
+      expect(await emptyHistory.count()).toBe(1);
+      expect(
+        await page
+          .getByRole("region", { name: "Command history" })
+          .locator("ul")
+          .count(),
+      ).toBe(0);
+      await page.unroute("**/api/kernel/owner-journal", emptyJournal);
       omitCheckedCommand = true;
       await journal.press("Enter");
       await page.getByText(/command different-synthetic-command/).waitFor();
