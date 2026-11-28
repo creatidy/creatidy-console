@@ -13,6 +13,17 @@ type Proposal = {
   forgejoSubjects: unknown[];
 };
 
+const readingDisposition =
+  "Reading the disposition of the exact original approval.";
+const checkingReceipt =
+  "Checking the exact original command on its original channel.";
+const unknownCheckOutcome =
+  "The outcome remains unknown; do not issue a new command blindly.";
+
+function isCheckingOutcome(message: string) {
+  return message === readingDisposition || message === checkingReceipt;
+}
+
 export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
   const [status, setStatus] = useState<
     | "checking"
@@ -444,6 +455,7 @@ function KernelApprovalPanel({
 }) {
   const [expiry, setExpiry] = useState("");
   const [message, setMessage] = useState("");
+  const [checkedCommand, setCheckedCommand] = useState<string>();
   const [review, setReview] = useState<{
     review: string;
     scopeDigest: string;
@@ -475,6 +487,9 @@ function KernelApprovalPanel({
       setHistoryVisible(false);
       setHistoryMessage("");
       setPreparationMessage("");
+      setMessage((current) =>
+        isCheckingOutcome(current) ? unknownCheckOutcome : current,
+      );
     };
     const visibility = () => {
       if (document.visibilityState === "visible") historyNavigation.restore();
@@ -625,6 +640,7 @@ function KernelApprovalPanel({
   async function approve() {
     if (!review || pending || !visible) return;
     const selected = review;
+    setCheckedCommand(undefined);
     if (document.activeElement === confirmControl.current)
       historyHeading.current?.focus();
     setReview(undefined);
@@ -852,15 +868,13 @@ function KernelApprovalPanel({
     trigger: HTMLButtonElement,
   ) {
     if (pending || document.visibilityState !== "visible") return;
+    const current = ++generation.current;
     if (document.activeElement === trigger) historyHeading.current?.focus();
     setHistory(undefined);
     setHistoryMessage("");
     setPending(true);
-    setMessage(
-      readOnly
-        ? "Reading the disposition of the exact original approval."
-        : "Checking the exact original command on its original channel.",
-    );
+    setCheckedCommand(commandId);
+    setMessage(readOnly ? readingDisposition : checkingReceipt);
     const controller = new AbortController();
     active.current = controller;
     const timeout = setTimeout(() => controller.abort(), 10000);
@@ -872,6 +886,7 @@ function KernelApprovalPanel({
         cache: "no-store",
         signal: controller.signal,
       });
+      if (current !== generation.current) return;
       if (response.status === 401) {
         expired();
         return;
@@ -884,6 +899,7 @@ function KernelApprovalPanel({
       }
       if (!response.ok) throw new Error();
       const result = (await response.json()) as { kind?: unknown };
+      if (current !== generation.current) return;
       setMessage(
         result.kind === "historical-receipt-shape"
           ? "A historical receipt was returned; it is not proof of current authority or an effect."
@@ -891,15 +907,13 @@ function KernelApprovalPanel({
             ? "Kernel refused this approval before execution because its revision was stale. Do not retry it. A new approval requires a fresh review."
             : result.kind === "intent-recorded"
               ? "Kernel recorded the intent without a receipt. The outcome remains unknown."
-              : "The outcome remains unknown; do not issue a new command blindly.",
+              : unknownCheckOutcome,
       );
     } catch {
-      setMessage(
-        "The outcome remains unknown; do not issue a new command blindly.",
-      );
+      if (current === generation.current) setMessage(unknownCheckOutcome);
     } finally {
       clearTimeout(timeout);
-      setPending(false);
+      if (current === generation.current) setPending(false);
     }
   }
 
@@ -988,7 +1002,23 @@ function KernelApprovalPanel({
         >
           Inspect command history
         </button>
-        <p role="status">{message}</p>
+        <p role="status">
+          {message && checkedCommand !== undefined && (
+            <>
+              {isCheckingOutcome(message)
+                ? "Outcome check"
+                : "Previous outcome check"}
+              {(visible || historyVisible) && (
+                <>
+                  {" "}
+                  for command <code>{JSON.stringify(checkedCommand)}</code>
+                </>
+              )}
+              {": "}
+            </>
+          )}
+          {message}
+        </p>
         <p role="status">{historyMessage}</p>
         {history && historyVisible && (
           <ul>

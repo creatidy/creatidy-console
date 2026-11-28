@@ -32,8 +32,8 @@ export default function App() {
   const skipLink = useRef<HTMLAnchorElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const main = useRef<HTMLElement>(null);
-  const focusedBeforeHide = useRef(false);
-  const deferredSignInFocus = useRef(false);
+  const focusedBeforeHide = useRef<Element | null>(null);
+  const deferredHeadingFocus = useRef(false);
   const confirmation = useRef<HTMLInputElement>(null);
   const screen = !session
     ? "connection"
@@ -49,15 +49,15 @@ export default function App() {
   useLayoutEffect(() => {
     const before = previousScreen.current;
     previousScreen.current = screen;
-    deferredSignInFocus.current =
-      before === "overview" &&
-      screen === "login" &&
+    const moveToHeading =
+      before !== screen && (before !== "connection" || retryRequested.current);
+    deferredHeadingFocus.current =
+      moveToHeading &&
       document.visibilityState !== "visible" &&
-      focusedBeforeHide.current;
+      focusedBeforeHide.current?.isConnected === false;
     // Do not interrupt initial navigation or pull focus into an inactive tab.
     if (
-      before !== screen &&
-      (before !== "connection" || retryRequested.current) &&
+      moveToHeading &&
       document.visibilityState === "visible" &&
       document.activeElement !== skipLink.current
     ) {
@@ -68,24 +68,30 @@ export default function App() {
 
   useEffect(() => {
     const rememberFocus = () => {
-      focusedBeforeHide.current =
-        main.current?.contains(document.activeElement) ?? false;
+      const focused = document.activeElement;
+      if (main.current?.contains(focused)) focusedBeforeHide.current = focused;
+    };
+    const forgetFocus = () => {
+      deferredHeadingFocus.current = false;
+      focusedBeforeHide.current = null;
     };
     const onVisibility = () => {
       if (document.visibilityState !== "visible") {
         rememberFocus();
         return;
       }
-      if (deferredSignInFocus.current) {
-        deferredSignInFocus.current = false;
-        if (document.activeElement === document.body) heading.current?.focus();
-      }
-      focusedBeforeHide.current = false;
+      const restore = deferredHeadingFocus.current;
+      forgetFocus();
+      if (restore && document.activeElement === document.body)
+        heading.current?.focus();
     };
     // Capture before panels discard their transient controls on hide.
     document.addEventListener("visibilitychange", onVisibility, true);
-    return () =>
+    document.addEventListener("focusin", forgetFocus);
+    return () => {
       document.removeEventListener("visibilitychange", onVisibility, true);
+      document.removeEventListener("focusin", forgetFocus);
+    };
   }, []);
 
   function invalidate(
@@ -96,7 +102,7 @@ export default function App() {
       document.visibilityState !== "visible" &&
       main.current?.contains(document.activeElement)
     )
-      focusedBeforeHide.current = true;
+      focusedBeforeHide.current = document.activeElement;
     invalidatedGeneration.current = ++generation.current;
     setSession({ configured: true, authenticated: false });
     setChecking(false);

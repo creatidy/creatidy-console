@@ -216,17 +216,37 @@ it.skipIf(!existsSync(chrome))(
       await page
         .getByLabel("Owner password", { exact: true })
         .fill("synthetic-owner-password");
-      const [loginResponse] = await Promise.all([
-        page.waitForResponse(
-          (response) =>
-            response.url() === `${origin}/api/login` &&
-            response.request().method() === "POST",
-          { timeout: 5000 },
-        ),
-        page.getByRole("button", { name: "Sign in" }).click(),
-      ]);
-      expect(loginResponse.status()).toBe(200);
+      const switchVisibility = (value) =>
+        page.evaluate((value) => {
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            value,
+          });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, value);
+      const loginStarted = Promise.withResolvers();
+      const releaseLogin = Promise.withResolvers();
+      const heldLogin = async (route) => {
+        loginStarted.resolve();
+        await releaseLogin.promise;
+        await route.continue();
+      };
+      await page.route("**/api/login", heldLogin);
+      const loginResponse = page.waitForResponse(`${origin}/api/login`);
+      await page.getByRole("button", { name: "Sign in" }).press("Enter");
+      try {
+        await loginStarted.promise;
+        await switchVisibility("hidden");
+      } finally {
+        releaseLogin.resolve();
+      }
+      expect((await loginResponse).status()).toBe(200);
+      await page.unroute("**/api/login", heldLogin);
       await page.getByRole("heading", { name: "Your console" }).waitFor();
+      expect(
+        await hasFocus(page.getByRole("heading", { name: "Your console" })),
+      ).toBe(false);
+      await switchVisibility("visible");
       await page.getByRole("heading", { name: "Operator overview" }).waitFor();
       await page
         .getByText(/No supported local Kernel snapshot capability/)
@@ -271,14 +291,6 @@ it.skipIf(!existsSync(chrome))(
       await assertReflow();
       await page.emulateMedia({ forcedColors: null, reducedMotion: null });
       await page.setViewportSize({ width: 1280, height: 720 });
-      const switchVisibility = (value) =>
-        page.evaluate((value) => {
-          Object.defineProperty(document, "visibilityState", {
-            configurable: true,
-            value,
-          });
-          document.dispatchEvent(new Event("visibilitychange"));
-        }, value);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(
@@ -1724,6 +1736,21 @@ it.skipIf(!existsSync(chrome))(
                 receipt: null,
                 canReplay: true,
               },
+              {
+                commandId: "different-synthetic-command",
+                scope: hostile,
+                action: "approve",
+                outcome: "refused",
+                canReplay: false,
+                approval: {
+                  revision: "0",
+                  proposalDigest: "a".repeat(64),
+                  scopeDigest: "b".repeat(64),
+                  decisionId: "different-decision",
+                  requestedExpiry: "2000000001",
+                },
+                receipt: null,
+              },
             ],
           },
         });
@@ -1898,6 +1925,23 @@ it.skipIf(!existsSync(chrome))(
       }
       await page.getByText(/A historical receipt was returned/).waitFor();
       expect(await hasFocus(historyHeading)).toBe(true);
+      await journal.press("Enter");
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      const receiptNotice = page
+        .getByRole("status")
+        .filter({ hasText: "A historical receipt was returned" });
+      expect(await receiptNotice.textContent()).toContain(
+        'Previous outcome check for command "synthetic-command"',
+      );
+      expect(await receiptNotice.textContent()).not.toContain(
+        "different-synthetic-command",
+      );
+      await switchVisibility("hidden");
+      await page
+        .getByText(/command different-synthetic-command/)
+        .waitFor({ state: "detached" });
+      expect(await receiptNotice.locator("code").count()).toBe(0);
+      await switchVisibility("visible");
       await page.clock.fastForward(10000);
       await page
         .getByRole("button", { name: "Inspect approval scope" })
