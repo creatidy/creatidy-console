@@ -1715,6 +1715,7 @@ it.skipIf(!existsSync(chrome))(
       const journalStarted = Promise.withResolvers();
       const releaseJournal = Promise.withResolvers();
       let omitCheckedCommand = false;
+      let checkedCommandRefused = false;
       await page.route("**/api/kernel/owner-journal", async (route) => {
         journalStarted.resolve();
         await releaseJournal.promise;
@@ -1726,7 +1727,7 @@ it.skipIf(!existsSync(chrome))(
                 commandId: "synthetic-command",
                 scope: hostile,
                 action: "approve",
-                outcome: "unknown",
+                outcome: checkedCommandRefused ? "refused" : "unknown",
                 approval: {
                   revision: "-1",
                   proposalDigest: "a".repeat(64),
@@ -1735,7 +1736,7 @@ it.skipIf(!existsSync(chrome))(
                   requestedExpiry: "2000000000",
                 },
                 receipt: null,
-                canReplay: true,
+                canReplay: !checkedCommandRefused,
               },
               {
                 commandId: "different-synthetic-command",
@@ -1986,33 +1987,58 @@ it.skipIf(!existsSync(chrome))(
       expect(await receiptNotice.getAttribute("aria-describedby")).toBe(
         "kernel-outcome-subject",
       );
-      const refusedReplay = (route) =>
-        route.fulfill({ json: { kind: "terminal-refusal" } });
-      await page.route("**/api/kernel/owner-replay", refusedReplay);
+      const unavailableReplay = (route) => route.fulfill({ status: 409 });
+      await page.route("**/api/kernel/owner-replay", unavailableReplay);
       await receiptControl.press("Enter");
-      const refusal = page.getByText(
-        /Kernel refused this approval before execution/,
-      );
       const lookupStatus = page
         .getByRole("status")
         .filter({ hasText: "Previous outcome check:" });
-      await lookupStatus.waitFor();
-      expect(await refusal.count()).toBe(0);
-      expect(await lookupStatus.textContent()).toContain(
-        "Inspect command history for the matching entry.",
-      );
+      await lookupStatus
+        .filter({ hasText: "No authorized outcome was available." })
+        .waitFor();
+      expect(await lookupStatus.textContent()).not.toContain("refused");
       expect(await outcomeSubject.count()).toBe(0);
+      await page.unroute("**/api/kernel/owner-replay", unavailableReplay);
+      await journal.press("Enter");
+      await receiptControl.waitFor();
+      const refusedReplay = (route) => {
+        checkedCommandRefused = true;
+        return route.fulfill({ json: { kind: "terminal-refusal" } });
+      };
+      await page.route("**/api/kernel/owner-replay", refusedReplay);
+      await receiptControl.press("Enter");
+      await lookupStatus.waitFor();
+      const assertKnownRefusal = async () => {
+        const text = await lookupStatus.textContent();
+        expect(text).toContain(
+          "Kernel refused the previously checked approval before execution",
+        );
+        expect(text).toContain("Do not retry that approval.");
+        expect(text).toContain(
+          "Inspect command history for the matching entry.",
+        );
+      };
+      await assertKnownRefusal();
+      expect(await outcomeSubject.count()).toBe(0);
+      const failedJournal = (route) => route.fulfill({ status: 503 });
+      await page.route("**/api/kernel/owner-journal", failedJournal);
+      await journal.press("Enter");
+      await page
+        .getByText("Command history unavailable.", { exact: true })
+        .waitFor();
+      await assertKnownRefusal();
+      expect(await outcomeSubject.count()).toBe(0);
+      await page.unroute("**/api/kernel/owner-journal", failedJournal);
       omitCheckedCommand = true;
       await journal.press("Enter");
       await page.getByText(/command different-synthetic-command/).waitFor();
       expect(await receiptControl.count()).toBe(0);
-      expect(await refusal.count()).toBe(0);
+      await assertKnownRefusal();
       expect(await outcomeSubject.count()).toBe(0);
       omitCheckedCommand = false;
       await journal.press("Enter");
-      await receiptControl.waitFor();
-      expect(await refusal.count()).toBe(1);
-      expect(await outcomeSubject.getByText(/Do not retry it/).count()).toBe(1);
+      await outcomeSubject.waitFor();
+      await assertKnownRefusal();
       expect(await outcomeSubject.locator("code").textContent()).toBe(
         '"synthetic-command"',
       );

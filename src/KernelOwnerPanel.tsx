@@ -20,7 +20,7 @@ const checkingReceipt =
 const unknownCheckOutcome =
   "The outcome remains unknown; do not issue a new command blindly.";
 const staleApprovalRefusal =
-  "Kernel refused this approval before execution because its revision was stale. Do not retry it. A new approval requires a fresh review.";
+  "Kernel refused the previously checked approval before execution because its revision was stale. Do not retry that approval. A new approval requires a fresh review. Inspect command history for the matching entry.";
 
 function isCheckingOutcome(message: string) {
   return message === readingDisposition || message === checkingReceipt;
@@ -924,7 +924,6 @@ function KernelApprovalPanel({
     history?.some((entry) => entry.commandId === checkedCommand)
       ? checkedCommand
       : undefined;
-  const checkedRefusal = message === staleApprovalRefusal;
 
   return (
     <>
@@ -1015,7 +1014,6 @@ function KernelApprovalPanel({
           {visibleCheckedCommand !== undefined && (
             <span id="kernel-outcome-subject">
               Command <code>{JSON.stringify(visibleCheckedCommand)}</code>.{" "}
-              {checkedRefusal && `${staleApprovalRefusal} `}
             </span>
           )}
           <span
@@ -1031,9 +1029,7 @@ function KernelApprovalPanel({
               (isCheckingOutcome(message)
                 ? "Outcome check: "
                 : "Previous outcome check: ")}
-            {checkedRefusal
-              ? "Inspect command history for the matching entry."
-              : message}
+            {message}
           </span>
         </p>
         <p role="status">{historyMessage}</p>
