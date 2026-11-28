@@ -1656,6 +1656,19 @@ it.skipIf(!existsSync(chrome))(
       const unknownApproval = page.getByText(/Approval outcome is unknown/);
       await unknownApproval.waitFor();
       expect(approvals).toBe(3);
+      await reviewControl.press("Enter");
+      const reviewInstruction = page.getByText(/Review these exact values/);
+      const confirmApproval = page.getByRole("button", {
+        name: "Confirm approval",
+      });
+      await reviewInstruction.waitFor();
+      expect(await confirmApproval.count()).toBe(1);
+      await journal.press("Enter");
+      await receiptControl.waitFor();
+      expect(await confirmApproval.count()).toBe(0);
+      expect(await reviewInstruction.count()).toBe(0);
+      expect(await unknownApproval.count()).toBe(1);
+      expect(approvals).toBe(3);
       for (const moveFocus of [false, true]) {
         const recheckStarted = Promise.withResolvers();
         const releaseRecheck = Promise.withResolvers();

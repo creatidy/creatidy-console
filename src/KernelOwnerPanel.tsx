@@ -449,6 +449,7 @@ function KernelApprovalPanel({
   const [pending, setPending] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>();
   const [historyMessage, setHistoryMessage] = useState("");
+  const [preparationMessage, setPreparationMessage] = useState("");
   const confirmControl = useRef<HTMLButtonElement>(null);
   const [historyVisible, setHistoryVisible] = useState(false);
   const historyNavigation = useNavigationFocus(
@@ -467,6 +468,7 @@ function KernelApprovalPanel({
       setHistory(undefined);
       setHistoryVisible(false);
       setHistoryMessage("");
+      setPreparationMessage("");
     };
     const visibility = () => {
       if (document.visibilityState !== "visible") clear();
@@ -537,7 +539,7 @@ function KernelApprovalPanel({
     const timeout = setTimeout(() => controller.abort(), 10000);
     setReview(undefined);
     setPending(true);
-    setMessage("Reading current review evidence.");
+    setPreparationMessage("Reading current review evidence.");
     try {
       const response = await fetch("/api/kernel/owner-review", {
         method: "POST",
@@ -553,7 +555,7 @@ function KernelApprovalPanel({
       if (response.status === 409) {
         const refusal = (await response.json()) as { error?: unknown };
         if (current === generation.current)
-          setMessage(
+          setPreparationMessage(
             refusal.error === "Unresolved command; inspect history"
               ? "A previous command is unresolved; inspect command history. No approval was sent."
               : "The proposal changed during review. No approval was sent.",
@@ -600,12 +602,10 @@ function KernelApprovalPanel({
         approvalExpiry: expiry,
         text: result.text,
       });
-      setMessage(
-        "Review these exact values before confirming. The producer may refuse stale or unauthorized requests.",
-      );
+      setPreparationMessage("");
     } catch {
       if (current === generation.current)
-        setMessage("Review unavailable; no approval was sent.");
+        setPreparationMessage("Review unavailable; no approval was sent.");
     } finally {
       clearTimeout(timeout);
       if (current === generation.current) setPending(false);
@@ -687,6 +687,7 @@ function KernelApprovalPanel({
     const timeout = setTimeout(() => controller.abort(), 10000);
     setHistory(undefined);
     setReview(undefined);
+    setPreparationMessage("");
     setHistoryMessage("Reading command history.");
     setPending(true);
     try {
@@ -915,6 +916,7 @@ function KernelApprovalPanel({
             setPending(false);
             setExpiry(event.target.value);
             setReview(undefined);
+            setPreparationMessage("");
           }}
         />
         <button
@@ -925,6 +927,11 @@ function KernelApprovalPanel({
         >
           Review exact approval
         </button>
+        <p role="status">
+          {review
+            ? "Review these exact values before confirming. The producer may refuse stale or unauthorized requests."
+            : preparationMessage}
+        </p>
         {review && (
           <>
             <p>Bound program: {scope}</p>
