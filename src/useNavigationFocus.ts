@@ -31,9 +31,8 @@ export function useNavigationFocus(
     ).find(
       (element) =>
         element.getAttribute(attribute) === key &&
-        !element.matches(
-          ":disabled, [aria-disabled=true], [data-focus-fallback-only]",
-        ) &&
+        // ARIA-disabled controls may intentionally remain keyboard-focusable.
+        !element.matches(":disabled, [data-focus-fallback-only]") &&
         !element.closest("[hidden]"),
     );
     (target ?? fallback.current)?.focus();

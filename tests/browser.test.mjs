@@ -1652,6 +1652,27 @@ it.skipIf(!existsSync(chrome))(
         await reviewStarted.promise;
         expect(await hasFocus(reviewControl)).toBe(true);
         expect(await reviewControl.getAttribute("aria-disabled")).toBe("true");
+        const duringReview = Promise.withResolvers();
+        const releaseDuringReview = Promise.withResolvers();
+        const overlap = async (route) => {
+          duringReview.resolve();
+          await releaseDuringReview.promise;
+          await route.fallback();
+        };
+        await page.route("**/api/kernel/session-check", overlap);
+        try {
+          await switchVisibility("visible");
+          await duringReview.promise;
+          await reviewControl.waitFor({ state: "hidden" });
+        } finally {
+          releaseDuringReview.resolve();
+        }
+        await reviewControl.waitFor();
+        await page.unroute("**/api/kernel/session-check", overlap);
+        expect(await hasFocus(reviewControl)).toBe(true);
+        expect(await reviewControl.getAttribute("aria-disabled")).toBe("true");
+        await page.keyboard.press("Enter");
+        expect(reviewRequests).toBe(1);
       } finally {
         releaseReview.resolve();
       }
