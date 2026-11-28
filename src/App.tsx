@@ -351,6 +351,9 @@ export default function App() {
             minLength={session.configured ? undefined : 12}
             maxLength={1024}
             required
+            onChange={() => {
+              if (confirmationMismatch) setError("");
+            }}
           />
           {!session.configured && (
             <>
@@ -372,6 +375,9 @@ export default function App() {
                 minLength={12}
                 maxLength={1024}
                 required
+                onChange={() => {
+                  if (confirmationMismatch) setError("");
+                }}
               />
             </>
           )}

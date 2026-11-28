@@ -39,6 +39,7 @@ export default function KernelSnapshotPanel({
   const [previousWindows, setPreviousWindows] = useState<number[]>([]);
   const [visible, setVisible] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [checkingSnapshot, setCheckingSnapshot] = useState(false);
   const [capability, setCapability] = useState(initialStatus);
   const [message, setMessage] = useState<string | null>(null);
   const generation = useRef(0);
@@ -71,6 +72,7 @@ export default function KernelSnapshotPanel({
       setPreviousWindows([]);
       setVisible(false);
       setLoading(false);
+      setCheckingSnapshot(false);
     };
     const discardCheckedSnapshot = () => {
       restoreFocus();
@@ -83,6 +85,7 @@ export default function KernelSnapshotPanel({
       const controller = new AbortController();
       active.current = checking = controller;
       const deadline = setTimeout(() => controller.abort(), 5000);
+      setCheckingSnapshot(hasSnapshot.current);
       setVisible(false);
       const unconfirmed = () => {
         if (hasSnapshot.current) setMessage(hiddenMessage);
@@ -121,6 +124,7 @@ export default function KernelSnapshotPanel({
         if (current === generation.current) unconfirmed();
       } finally {
         clearTimeout(deadline);
+        if (current === generation.current) setCheckingSnapshot(false);
         if (active.current === controller) active.current = null;
         if (checking === controller) checking = null;
       }
@@ -170,6 +174,7 @@ export default function KernelSnapshotPanel({
     if (page === undefined) resetWindow();
     setVisible(false);
     setMessage("Reading a bounded snapshot.");
+    setCheckingSnapshot(false);
     setLoading(true);
     try {
       const response = await fetch("/api/kernel/snapshot", {
@@ -288,6 +293,12 @@ export default function KernelSnapshotPanel({
       <p role="status">
         {message ?? capabilityMessages[capability ?? "ready"]}
       </p>
+      {checkingSnapshot && (
+        <p>
+          Snapshot details are temporarily hidden while Console checks the
+          session.
+        </p>
+      )}
       <button
         ref={readButton}
         type="button"

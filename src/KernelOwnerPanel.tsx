@@ -19,6 +19,18 @@ const checkingReceipt =
   "Checking the exact original command on its original channel.";
 const unknownCheckOutcome =
   "The outcome remains unknown; do not issue a new command blindly.";
+const submittingApproval =
+  "Submitting approval; a lost reply cannot prove its outcome.";
+const interruptedApproval =
+  "Approval outcome may be unknown; do not retry blindly. Check command history and producer evidence.";
+const expiryFormat = "Use 1 to 19 digits, starting with 1 to 9.";
+
+function expiryProblem(value: string): string {
+  if (!/^[1-9][0-9]{0,18}$/.test(value)) return expiryFormat;
+  if (BigInt(value) > 9223372036854775807n)
+    return "Enter a value no greater than 9223372036854775807.";
+  return "";
+}
 const staleApprovalRefusal =
   "Kernel refused the previously checked approval before execution because its revision was stale. Do not retry that approval. A new approval requires a fresh review. Inspect command history for the matching entry.";
 
@@ -38,10 +50,11 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
   >("checking");
   const [proposal, setProposal] = useState<Proposal>();
   const [visible, setVisible] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const disclosure = useRef<HTMLDetailsElement>(null);
   const disclosureOpen = useRef(false);
   const navigation = useNavigationFocus(
-    status === "connected" ? visible : status !== "checking",
+    !retrying && (status === "connected" ? visible : status !== "checking"),
   );
   const [canApprove, setCanApprove] = useState(false);
   const [approvalScope, setApprovalScope] = useState<{
@@ -184,7 +197,8 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       const signal = active.signal;
       const timeout = setTimeout(() => active.abort(), 11000);
       // Keep the outage notice and Retry control stable during cached polls.
-      if (!cached || explicitRetry) setStatus("checking");
+      setRetrying(explicitRetry);
+      if (!cached && !explicitRetry) setStatus("checking");
       try {
         if (!cached) {
           const response = await fetch("/api/kernel/owner", {
@@ -277,11 +291,15 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
         }
       } finally {
         clearTimeout(timeout);
+        if (current === generation) setRetrying(false);
       }
     };
     const visibility = () => {
       if (document.visibilityState === "visible") void check();
-      else hide();
+      else {
+        hide();
+        setRetrying(false);
+      }
     };
     document.addEventListener("visibilitychange", visibility);
     retryProposal.current = () => void check(true);
@@ -305,7 +323,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
         Kernel owner actions
       </h2>
       <p role="status">
-        {status === "checking"
+        {status === "checking" || retrying
           ? "Checking owner capability."
           : status === "unavailable"
             ? "Unavailable: no verified Kernel owner capability is connected. Console login does not grant Kernel authority."
@@ -324,7 +342,10 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
           type="button"
           ref={retryButton}
           data-navigation-focus="proposal-retry"
-          onClick={() => retryProposal.current?.()}
+          aria-disabled={retrying}
+          onClick={() => {
+            if (!retrying) retryProposal.current?.();
+          }}
         >
           Retry Kernel proposal
         </button>
@@ -420,6 +441,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
 }
 
 type HistoryEntry = {
+  receiptPending: boolean;
   commandId: string;
   scope: string;
   producer?: string;
@@ -456,6 +478,14 @@ function KernelApprovalPanel({
   expired: () => void;
 }) {
   const [expiry, setExpiry] = useState("");
+  const [deadlineRejected, setDeadlineRejected] = useState(false);
+  const expiryInput = useRef<HTMLInputElement>(null);
+  const formatProblem = expiryProblem(expiry);
+  const expiryError = deadlineRejected
+    ? "The requested expiry has passed. Enter a later value in the producer's clock units."
+    : expiry
+      ? formatProblem
+      : "";
   const [message, setMessage] = useState("");
   const [checkedCommand, setCheckedCommand] = useState<string>();
   const [review, setReview] = useState<{
@@ -487,10 +517,22 @@ function KernelApprovalPanel({
       setPending(false);
       setHistory(undefined);
       setHistoryVisible(false);
-      setHistoryMessage("");
-      setPreparationMessage("");
+      setHistoryMessage((current) =>
+        current === "Reading command history."
+          ? "Command history read interrupted. Inspect command history again."
+          : "",
+      );
+      setPreparationMessage((current) =>
+        current === "Reading current review evidence."
+          ? "Approval review interrupted. Review again; no approval was sent."
+          : "",
+      );
       setMessage((current) =>
-        isCheckingOutcome(current) ? unknownCheckOutcome : current,
+        isCheckingOutcome(current)
+          ? unknownCheckOutcome
+          : current === submittingApproval
+            ? interruptedApproval
+            : current,
       );
     };
     const visibility = () => {
@@ -558,7 +600,7 @@ function KernelApprovalPanel({
   }, [history, expired]);
 
   async function prepare() {
-    if (pending || !visible || !/^[1-9][0-9]{0,18}$/.test(expiry)) return;
+    if (pending || !visible || formatProblem || deadlineRejected) return;
     const current = ++generation.current;
     active.current?.abort();
     const controller = new AbortController();
@@ -581,12 +623,25 @@ function KernelApprovalPanel({
       }
       if (response.status === 409) {
         const refusal = (await response.json()) as { error?: unknown };
-        if (current === generation.current)
+        if (current === generation.current) {
+          if (refusal.error === "Approval deadline expired") {
+            setDeadlineRejected(true);
+            setPreparationMessage(
+              "The requested expiry has passed. No approval was sent.",
+            );
+            if (
+              document.activeElement?.getAttribute("data-navigation-focus") ===
+              "review-approval"
+            )
+              expiryInput.current?.focus();
+            return;
+          }
           setPreparationMessage(
             refusal.error === "Unresolved command; inspect history"
               ? "A previous command is unresolved; inspect command history. No approval was sent."
               : "The proposal changed during review. No approval was sent.",
           );
+        }
         return;
       }
       if (!response.ok) throw new Error();
@@ -641,13 +696,14 @@ function KernelApprovalPanel({
 
   async function approve() {
     if (!review || pending || !visible) return;
+    const current = ++generation.current;
     const selected = review;
     setCheckedCommand(undefined);
     if (document.activeElement === confirmControl.current)
       historyHeading.current?.focus();
     setReview(undefined);
     setPending(true);
-    setMessage("Submitting approval; a lost reply cannot prove its outcome.");
+    setMessage(submittingApproval);
     const controller = new AbortController();
     active.current = controller;
     const timeout = setTimeout(() => controller.abort(), 10000);
@@ -659,6 +715,7 @@ function KernelApprovalPanel({
         cache: "no-store",
         signal: controller.signal,
       });
+      if (current !== generation.current) return;
       if (response.status === 401) {
         expired();
         return;
@@ -672,6 +729,7 @@ function KernelApprovalPanel({
           error?: unknown;
           kind?: unknown;
         };
+        if (current !== generation.current) return;
         if (refusal.error === "Owner channel busy; no command sent") {
           setMessage(
             "The owner channel was busy; no approval was sent. Review again when it is available.",
@@ -690,6 +748,7 @@ function KernelApprovalPanel({
         kind?: unknown;
         action?: unknown;
       };
+      if (current !== generation.current) return;
       setMessage(
         result.kind === "historical-receipt-shape" &&
           result.action === "approve"
@@ -697,12 +756,10 @@ function KernelApprovalPanel({
           : "Approval outcome is unknown; do not retry blindly. Check command history and producer evidence.",
       );
     } catch {
-      setMessage(
-        "Approval outcome may be unknown; do not retry blindly. Check command history and producer evidence.",
-      );
+      if (current === generation.current) setMessage(interruptedApproval);
     } finally {
       clearTimeout(timeout);
-      setPending(false);
+      if (current === generation.current) setPending(false);
     }
   }
 
@@ -810,6 +867,10 @@ function KernelApprovalPanel({
           scope: item.scope,
           action: item.action,
           outcome: item.outcome,
+          receiptPending:
+            item.outcome === "unknown" &&
+            "receiptPending" in item &&
+            item.receiptPending === true,
           canReplay: item.canReplay,
           canRecover: "canRecover" in item && item.canRecover === true,
           ...("producer" in item &&
@@ -936,32 +997,44 @@ function KernelApprovalPanel({
       </p>
       <section aria-label="Review approval" hidden={!visible}>
         <h3>Review approval</h3>
-        <p>
-          Enter the approval expiry as a positive integer in the producer's
-          clock units. The producer may cap it to earlier evidence expiry.
+        <p id="kernel-approval-expiry-format">
+          Enter the expiry in the producer's clock units: 1 to 19 digits,
+          starting with 1 to 9, up to 9223372036854775807. The producer may cap
+          it to earlier evidence expiry.
         </p>
         <label htmlFor="kernel-approval-expiry">
           Requested producer expiry
         </label>
         <input
           id="kernel-approval-expiry"
+          ref={expiryInput}
           data-navigation-focus="approval-expiry"
           inputMode="numeric"
-          disabled={pending}
+          readOnly={pending}
+          aria-invalid={Boolean(expiryError) || undefined}
+          aria-describedby={
+            expiryError
+              ? "kernel-approval-expiry-format kernel-approval-expiry-error"
+              : "kernel-approval-expiry-format"
+          }
           value={expiry}
           onChange={(event) => {
             generation.current++;
             active.current?.abort();
             setPending(false);
             setExpiry(event.target.value);
+            setDeadlineRejected(false);
             setReview(undefined);
             setPreparationMessage("");
           }}
         />
+        <p id="kernel-approval-expiry-error" role="status">
+          {expiryError}
+        </p>
         <button
           type="button"
           data-navigation-focus="review-approval"
-          aria-disabled={pending || !/^[1-9][0-9]{0,18}$/.test(expiry)}
+          aria-disabled={pending || Boolean(formatProblem) || deadlineRejected}
           onClick={() => void prepare()}
         >
           Review exact approval
@@ -1040,11 +1113,13 @@ function KernelApprovalPanel({
             {history.map((entry) => (
               <li key={entry.commandId}>
                 Scope: {entry.scope}; {entry.action}:{" "}
-                {entry.outcome === "unknown"
-                  ? "outcome unknown; do not retry blindly"
-                  : entry.outcome === "refused"
-                    ? "terminal refusal: stale revision; not executed"
-                    : "historical receipt only"}{" "}
+                {entry.receiptPending
+                  ? "verified outcome awaiting local save; inspect command history again, do not resend"
+                  : entry.outcome === "unknown"
+                    ? "outcome unknown; do not retry blindly"
+                    : entry.outcome === "refused"
+                      ? "terminal refusal: stale revision; not executed"
+                      : "historical receipt only"}{" "}
                 (command {entry.commandId}){" "}
                 <p>
                   {entry.producer
@@ -1083,7 +1158,9 @@ function KernelApprovalPanel({
                     )}
                   </div>
                 )}
-                {entry.canRecover && entry.outcome === "unknown" ? (
+                {entry.canRecover &&
+                entry.outcome === "unknown" &&
+                !entry.receiptPending ? (
                   <button
                     type="button"
                     data-history-focus={`disposition:${entry.commandId}`}
@@ -1096,6 +1173,7 @@ function KernelApprovalPanel({
                   </button>
                 ) : (
                   entry.canReplay &&
+                  !entry.receiptPending &&
                   entry.outcome === "unknown" && (
                     <>
                       <p>

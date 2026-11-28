@@ -42,7 +42,9 @@ export default function MiSnapshotPanel({
   const [visible, setVisible] = useState(false);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const evidenceSummary = useRef<HTMLElement>(null);
+  const resultHeading = useRef<HTMLHeadingElement>(null);
   const restoreEvidenceFocus = useRef(false);
+  const [checkingResult, setCheckingResult] = useState(false);
   const [message, setMessage] = useState("No offline file inspected.");
   const generation = useRef(0);
   const active = useRef<AbortController | null>(null);
@@ -62,7 +64,22 @@ export default function MiSnapshotPanel({
   }
 
   useEffect(() => {
-    const hide = () => {
+    let restoreAfterHide = false;
+    const forget = () => {
+      restoreAfterHide = false;
+    };
+    const restoreFallback = () => {
+      if (restoreAfterHide && document.activeElement === document.body)
+        resultHeading.current?.focus();
+      forget();
+    };
+    const hide = (restore = false) => {
+      const hadResultOrRead = hasSnapshot.current || inspecting.current;
+      if (restore)
+        restoreAfterHide ||=
+          restoreEvidenceFocus.current ||
+          (evidenceSummary.current !== null &&
+            document.activeElement === evidenceSummary.current);
       generation.current++;
       active.current?.abort();
       hasSnapshot.current = false;
@@ -73,11 +90,17 @@ export default function MiSnapshotPanel({
       setPrevious(undefined);
       if (previousInput.current) previousInput.current.value = "";
       setVisible(false);
-      setMessage("Offline result hidden. Select the file again to inspect it.");
+      setCheckingResult(false);
+      if (hadResultOrRead)
+        setMessage(
+          "Offline result hidden. Select the file again to inspect it.",
+        );
     };
     const visibility = () => {
-      if (document.visibilityState !== "visible") hide();
+      if (document.visibilityState !== "visible") hide(true);
+      else restoreFallback();
     };
+    document.addEventListener("focusin", forget);
     document.addEventListener("visibilitychange", visibility);
     const timer = setInterval(async () => {
       if (
@@ -94,6 +117,7 @@ export default function MiSnapshotPanel({
         evidenceSummary.current !== null &&
         document.activeElement === evidenceSummary.current;
       setVisible(false);
+      setCheckingResult(true);
       try {
         const response = await fetch("/api/kernel/session-check", {
           cache: "no-store",
@@ -107,22 +131,29 @@ export default function MiSnapshotPanel({
           const authenticated =
             response.ok && (await response.json()).authenticated === true;
           if (current !== generation.current) return;
-          if (!authenticated) hide();
-          else if (
+          if (!authenticated || controller.signal.aborted) {
+            hide(true);
+            if (document.visibilityState === "visible") restoreFallback();
+          } else if (
             !controller.signal.aborted &&
             document.visibilityState === "visible"
           )
             setVisible(true);
         }
       } catch {
-        if (current === generation.current) hide();
+        if (current === generation.current) {
+          hide(true);
+          if (document.visibilityState === "visible") restoreFallback();
+        }
       } finally {
         clearTimeout(deadline);
+        if (current === generation.current) setCheckingResult(false);
         if (active.current === controller) active.current = null;
       }
     }, 10000);
     return () => {
       clearInterval(timer);
+      document.removeEventListener("focusin", forget);
       document.removeEventListener("visibilitychange", visibility);
       hide();
     };
@@ -138,23 +169,24 @@ export default function MiSnapshotPanel({
     active.current = controller;
     const deadline = setTimeout(() => controller.abort(), 10000);
     inspecting.current = true;
+    setCheckingResult(false);
     setVisible(false);
     setMessage("Inspecting an untrusted offline file.");
     let displayed = false;
     let sessionExpired = false;
-    const failure = (message: string) =>
-      setMessage(
-        hasSnapshot.current
-          ? `${message} The previous inspected file remains last known.`
-          : message,
-      );
+    let failureMessage = "The file could not be inspected.";
+    const failure = (message: string) => {
+      failureMessage = message;
+      setMessage(message);
+    };
     try {
       if (file.size > 256 * 1024) throw new Error();
       const text = new TextDecoder("utf-8", {
         fatal: true,
         ignoreBOM: true,
       }).decode(await file.arrayBuffer());
-      if (current !== generation.current || controller.signal.aborted) return;
+      if (current !== generation.current) return;
+      controller.signal.throwIfAborted();
       let body: object = { text };
       if (mode === "publication") {
         if (!/^[0-9a-f]{64}$/.test(digest)) {
@@ -179,8 +211,8 @@ export default function MiSnapshotPanel({
             fatal: true,
             ignoreBOM: true,
           }).decode(await previous.arrayBuffer());
-          if (current !== generation.current || controller.signal.aborted)
-            return;
+          if (current !== generation.current) return;
+          controller.signal.throwIfAborted();
           prior = {
             text: priorText,
             expected: {
@@ -277,13 +309,29 @@ export default function MiSnapshotPanel({
       );
     } catch {
       if (current === generation.current)
-        failure("The file could not be inspected.");
+        failure(
+          controller.signal.aborted
+            ? "File inspection timed out. Select the file again to try again."
+            : "The file could not be inspected.",
+        );
     } finally {
       clearTimeout(deadline);
+      if (active.current === controller) active.current = null;
       if (current === generation.current) {
         if (!displayed && !sessionExpired && hasSnapshot.current) {
           const recheck = new AbortController();
+          active.current = recheck;
+          setCheckingResult(true);
           const recheckDeadline = setTimeout(() => recheck.abort(), 5000);
+          const discardPrevious = () => {
+            hasSnapshot.current = false;
+            setSnapshot(undefined);
+            setPublication(undefined);
+            resetDisclosure();
+            setMessage(
+              `${failureMessage} The previous result was hidden because the session could not be confirmed. Select the file again to inspect it.`,
+            );
+          };
           try {
             const session = await fetch("/api/kernel/session-check", {
               cache: "no-store",
@@ -304,24 +352,19 @@ export default function MiSnapshotPanel({
                 authenticated &&
                 !recheck.signal.aborted &&
                 document.visibilityState === "visible"
-              )
+              ) {
                 setVisible(true);
-              else {
-                hasSnapshot.current = false;
-                setSnapshot(undefined);
-                setPublication(undefined);
-                resetDisclosure();
-              }
+                setMessage(
+                  `${failureMessage} The previous inspected file remains last known.`,
+                );
+              } else discardPrevious();
             }
           } catch {
-            if (current === generation.current) {
-              hasSnapshot.current = false;
-              setSnapshot(undefined);
-              setPublication(undefined);
-              resetDisclosure();
-            }
+            if (current === generation.current) discardPrevious();
           } finally {
             clearTimeout(recheckDeadline);
+            if (current === generation.current) setCheckingResult(false);
+            if (active.current === recheck) active.current = null;
           }
         }
         if (current !== generation.current) return;
@@ -347,10 +390,16 @@ export default function MiSnapshotPanel({
 
   return (
     <section aria-labelledby="mi-snapshot-heading">
-      <h2 id="mi-snapshot-heading" tabIndex={-1}>
+      <h2 id="mi-snapshot-heading" ref={resultHeading} tabIndex={-1}>
         Model Intelligence offline file
       </h2>
       <p role="status">{message}</p>
+      {checkingResult && (
+        <p>
+          The previous inspection result is temporarily hidden while Console
+          checks the session.
+        </p>
+      )}
       <p>
         Selected files are sent to the authenticated local Console at{" "}
         <code>{destination}</code> for in-memory inspection. Console does not

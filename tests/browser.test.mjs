@@ -207,6 +207,8 @@ it.skipIf(!existsSync(chrome))(
         "session-error",
       );
       await confirmation.fill("synthetic-owner-password");
+      expect(await confirmation.getAttribute("aria-invalid")).toBeNull();
+      expect(await page.getByText("Passwords do not match.").count()).toBe(0);
       await page.getByRole("button", { name: "Create owner" }).click();
       await page.getByRole("heading", { name: "Sign in" }).waitFor();
       expect(
@@ -484,6 +486,38 @@ it.skipIf(!existsSync(chrome))(
         .getByText(/previous inspected file remains last known/)
         .waitFor();
       await page.getByText(/Unverified file instance/).waitFor();
+      const failMiRecheck = (route) => route.abort("failed");
+      await page.route("**/api/kernel/session-check", failMiRecheck);
+      await page
+        .getByLabel("Select an offline snapshot (maximum 256 KiB)")
+        .setInputFiles({
+          name: "invalid.json",
+          mimeType: "application/json",
+          buffer: Buffer.from("{invalid"),
+        });
+      await page
+        .getByRole("region", { name: "Model Intelligence offline file" })
+        .getByRole("status")
+        .filter({
+          hasText:
+            "The previous result was hidden because the session could not be confirmed.",
+        })
+        .waitFor();
+      expect(
+        await page
+          .getByText(/previous inspected file remains last known/)
+          .count(),
+      ).toBe(0);
+      expect(await page.getByText(/Unverified file instance/).count()).toBe(0);
+      await page.unroute("**/api/kernel/session-check", failMiRecheck);
+      await page
+        .getByLabel("Select an offline snapshot (maximum 256 KiB)")
+        .setInputFiles({
+          name: "synthetic-mi.json",
+          mimeType: "application/json",
+          buffer: Buffer.from(JSON.stringify(mi)),
+        });
+      await page.getByText(/Unverified file instance/).waitFor();
       await page.evaluate(() => {
         const original = window.fetch.bind(window);
         let hold = true;
@@ -635,6 +669,13 @@ it.skipIf(!existsSync(chrome))(
         await page.clock.fastForward(10000);
         await startedDisclosureCheck;
         await disclosure.waitFor({ state: "detached" });
+        expect(
+          await page
+            .getByText(
+              "The previous inspection result is temporarily hidden while Console checks the session.",
+            )
+            .count(),
+        ).toBe(1);
       } finally {
         releaseDisclosureCheck();
       }
@@ -675,6 +716,23 @@ it.skipIf(!existsSync(chrome))(
       expect(await disclosure.evaluate((node) => node.parentElement.open)).toBe(
         false,
       );
+      await disclosure.focus();
+      await page.route("**/api/kernel/session-check", failMiRecheck);
+      await page.clock.fastForward(10000);
+      await page
+        .getByText(
+          "Offline result hidden. Select the file again to inspect it.",
+        )
+        .waitFor();
+      expect(await disclosure.count()).toBe(0);
+      expect(
+        await hasFocus(
+          page.getByRole("heading", {
+            name: "Model Intelligence offline file",
+          }),
+        ),
+      ).toBe(true);
+      await page.unroute("**/api/kernel/session-check", failMiRecheck);
       await page.reload();
       await page.getByRole("heading", { name: "Your console" }).waitFor();
       expect(await page.getByText(/Comparison of supplied files/).count()).toBe(
@@ -1187,6 +1245,13 @@ it.skipIf(!existsSync(chrome))(
         await previousPages.evaluate((node) => document.activeElement === node),
       ).toBe(true);
       expect(await page.getByText("Sampled work units").count()).toBe(0);
+      expect(
+        await page
+          .getByText(
+            "Snapshot details are temporarily hidden while Console checks the session.",
+          )
+          .count(),
+      ).toBe(1);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await lineage.press("Enter");
       await page.getByText("work_units: 25 total; 24 sampled").waitFor();
@@ -1195,6 +1260,13 @@ it.skipIf(!existsSync(chrome))(
         await Promise.resolve();
         await Promise.resolve();
       });
+      expect(
+        await page
+          .getByText(
+            "Snapshot details are temporarily hidden while Console checks the session.",
+          )
+          .count(),
+      ).toBe(0);
       expect(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
@@ -1381,7 +1453,8 @@ it.skipIf(!existsSync(chrome))(
       await retryProposal.press("Enter");
       try {
         await busyRetryStarted.promise;
-        await retryProposal.waitFor({ state: "detached" });
+        expect(await retryProposal.getAttribute("aria-disabled")).toBe("true");
+        expect(await hasFocus(retryProposal)).toBe(true);
         expect(await page.locator("pre").count()).toBe(0);
       } finally {
         releaseBusyRetry.resolve();
@@ -1671,7 +1744,47 @@ it.skipIf(!existsSync(chrome))(
         return route.fulfill({ json: { kind: "unknown" } });
       });
       const expiryField = page.getByLabel("Requested producer expiry");
+      const invalidReview = page.getByRole("button", {
+        name: "Review exact approval",
+      });
+      for (const invalid of ["0", "012", "12345678901234567890"]) {
+        await expiryField.fill(invalid);
+        expect(await expiryField.getAttribute("aria-invalid")).toBe("true");
+        expect(await expiryField.getAttribute("aria-describedby")).toContain(
+          "kernel-approval-expiry-error",
+        );
+        expect(
+          await page
+            .getByText("Use 1 to 19 digits, starting with 1 to 9.")
+            .count(),
+        ).toBe(1);
+        await invalidReview.press("Enter");
+        expect(reviewRequests).toBe(0);
+      }
+      await expiryField.fill("9223372036854775808");
+      expect(
+        await page
+          .getByText("Enter a value no greater than 9223372036854775807.")
+          .count(),
+      ).toBe(1);
+      await invalidReview.press("Enter");
+      expect(reviewRequests).toBe(0);
+      const expiredReview = (route) =>
+        route.fulfill({
+          status: 409,
+          json: { error: "Approval deadline expired" },
+        });
+      await page.route("**/api/kernel/owner-review", expiredReview);
+      await expiryField.fill("1");
+      await invalidReview.press("Enter");
+      await page
+        .getByText("The requested expiry has passed. No approval was sent.")
+        .waitFor();
+      expect(await expiryField.getAttribute("aria-invalid")).toBe("true");
+      expect(await hasFocus(expiryField)).toBe(true);
+      await page.unroute("**/api/kernel/owner-review", expiredReview);
       await expiryField.fill("2000000000");
+      expect(await expiryField.getAttribute("aria-invalid")).toBeNull();
       const releaseApprovalCheck = Promise.withResolvers();
       const holdApprovalCheck = async (route) => {
         await releaseApprovalCheck.promise;
@@ -1727,12 +1840,15 @@ it.skipIf(!existsSync(chrome))(
       expect(await hasFocus(reviewControl)).toBe(true);
       await reviewControl.press("Enter");
       const releaseCheckAfterReview = Promise.withResolvers();
+      const checkAfterReviewStarted = Promise.withResolvers();
       const heldCheckAfterReview = async (route) => {
+        checkAfterReviewStarted.resolve();
         await releaseCheckAfterReview.promise;
         await route.fallback();
       };
-      await page.route(sessionCheckPath, heldCheckAfterReview);
+      await page.route("**/api/kernel/session-check", heldCheckAfterReview);
       try {
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
         await reviewStartedWhileChecking.promise;
         const progress = page
           .getByRole("status")
@@ -1740,6 +1856,7 @@ it.skipIf(!existsSync(chrome))(
         await progress.waitFor();
         const liveNode = await progress.elementHandle();
         await switchVisibility("visible");
+        await checkAfterReviewStarted.promise;
         await reviewControl.waitFor({ state: "hidden" });
         releaseReviewWhileChecking.resolve();
         await page
@@ -1763,9 +1880,10 @@ it.skipIf(!existsSync(chrome))(
       } finally {
         releaseReviewWhileChecking.resolve();
         releaseCheckAfterReview.resolve();
+        await page.clock.resume();
       }
       await reviewControl.waitFor();
-      await page.unroute(sessionCheckPath, heldCheckAfterReview);
+      await page.unroute("**/api/kernel/session-check", heldCheckAfterReview);
       expect(await hasFocus(reviewControl)).toBe(true);
       await reviewControl.press("Enter");
       await page.getByText(/Review these exact values/).waitFor();
@@ -1791,6 +1909,7 @@ it.skipIf(!existsSync(chrome))(
       const releaseJournal = Promise.withResolvers();
       let omitCheckedCommand = false;
       let checkedCommandRefused = false;
+      let receiptPending = false;
       await page.route("**/api/kernel/owner-journal", async (route) => {
         journalStarted.resolve();
         await releaseJournal.promise;
@@ -1803,6 +1922,7 @@ it.skipIf(!existsSync(chrome))(
                 scope: hostile,
                 action: "approve",
                 outcome: checkedCommandRefused ? "refused" : "unknown",
+                ...(receiptPending ? { receiptPending: true } : {}),
                 approval: {
                   revision: "-1",
                   proposalDigest: "a".repeat(64),
@@ -1962,6 +2082,13 @@ it.skipIf(!existsSync(chrome))(
         expect(await page.getByText("Reading command history.").count()).toBe(
           0,
         );
+        expect(
+          await page
+            .getByText(
+              "Command history read interrupted. Inspect command history again.",
+            )
+            .count(),
+        ).toBe(1);
         expect(await unknownApproval.count()).toBe(1);
       } finally {
         releaseCancelledJournal.resolve();
@@ -2121,6 +2248,75 @@ it.skipIf(!existsSync(chrome))(
         "kernel-outcome-subject",
       );
       await page.unroute("**/api/kernel/owner-replay", refusedReplay);
+      receiptPending = true;
+      checkedCommandRefused = false;
+      await journal.press("Enter");
+      await page.getByText(/verified outcome awaiting local save/).waitFor();
+      expect(await receiptControl.count()).toBe(0);
+      receiptPending = false;
+
+      await page.evaluate(() => {
+        const fetchBefore = window.fetch;
+        window.fetch = function (resource, options) {
+          if (resource === "/api/kernel/owner" && options?.method === "POST") {
+            window.fetch = fetchBefore;
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: () =>
+                new Promise((resolve) => {
+                  window.releaseObsoleteApprovalBody = () =>
+                    resolve({
+                      kind: "historical-receipt-shape",
+                      action: "approve",
+                    });
+                }),
+            });
+          }
+          return fetchBefore.call(window, resource, options);
+        };
+      });
+      await reviewControl.press("Enter");
+      await page
+        .getByRole("button", { name: "Confirm approval" })
+        .press("Enter");
+      await page.waitForFunction(() =>
+        Boolean(window.releaseObsoleteApprovalBody),
+      );
+      await switchVisibility("hidden");
+      await switchVisibility("visible");
+      const heldHistory = Promise.withResolvers();
+      const releaseHeldHistory = Promise.withResolvers();
+      const holdHistoryAfterConfirmation = async (route) => {
+        heldHistory.resolve();
+        await releaseHeldHistory.promise;
+        await route.fallback();
+      };
+      await page.route(
+        "**/api/kernel/owner-journal",
+        holdHistoryAfterConfirmation,
+      );
+      await journal.press("Enter");
+      try {
+        await heldHistory.promise;
+        await page.evaluate(() => window.releaseObsoleteApprovalBody());
+        expect(await journal.getAttribute("aria-disabled")).toBe("true");
+        expect(
+          await page.getByText(/Approval outcome may be unknown/).count(),
+        ).toBe(1);
+        expect(
+          await page
+            .getByText(/A historical approval receipt was returned/)
+            .count(),
+        ).toBe(0);
+      } finally {
+        releaseHeldHistory.resolve();
+        await page.unroute(
+          "**/api/kernel/owner-journal",
+          holdHistoryAfterConfirmation,
+        );
+      }
+      await receiptControl.waitFor();
       await switchVisibility("hidden");
       await switchVisibility("visible");
       await page.clock.fastForward(10000);
@@ -2180,7 +2376,8 @@ it.skipIf(!existsSync(chrome))(
       });
       try {
         await retryCacheRead.promise;
-        await cachedRetry.waitFor({ state: "detached" });
+        expect(await cachedRetry.getAttribute("aria-disabled")).toBe("true");
+        expect(await hasFocus(cachedRetry)).toBe(true);
         expect(await page.locator("pre").count()).toBe(0);
         await movedFocus.focus();
       } finally {

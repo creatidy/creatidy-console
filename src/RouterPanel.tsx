@@ -231,9 +231,8 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       )}
       {refreshBusy && (
         <p>
-          An earlier Router refresh is still finishing. Retry the refresh to
-          read the new configuration. If status is unavailable, check it before
-          trying the refresh again.
+          Your last refresh request was not queued. If you still need a new
+          observation, check Router status before trying the refresh again.
         </p>
       )}
       <button
