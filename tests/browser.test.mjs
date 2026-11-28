@@ -1187,6 +1187,7 @@ it.skipIf(!existsSync(chrome))(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
       const readsBeforeClosure = snapshotReads;
+      expect(await hasFocus(lineage)).toBe(true);
       snapshotStatus = "disconnected";
       await page.clock.fastForward(10000);
       const unavailable = page.getByText(
@@ -1195,6 +1196,9 @@ it.skipIf(!existsSync(chrome))(
       await unavailable.waitFor({ timeout: 3000 });
       expect(await page.getByText("Sampled work units").count()).toBe(0);
       expect(snapshotReads).toBe(readsBeforeClosure);
+      expect(
+        await hasFocus(page.getByRole("button", { name: "Read snapshot" })),
+      ).toBe(true);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await unavailable.waitFor();
       expect(snapshotReads).toBe(readsBeforeClosure + 1);

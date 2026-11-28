@@ -44,6 +44,8 @@ export default function KernelSnapshotPanel({
   const generation = useRef(0);
   const active = useRef<AbortController | null>(null);
   const hasSnapshot = useRef(false);
+  const lineage = useRef<HTMLDivElement>(null);
+  const readButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const hide = () => {
@@ -57,6 +59,14 @@ export default function KernelSnapshotPanel({
       setVisible(false);
       setLoading(false);
     };
+    const discardCheckedSnapshot = () => {
+      if (
+        document.visibilityState === "visible" &&
+        lineage.current?.contains(document.activeElement)
+      )
+        readButton.current?.focus();
+      hide();
+    };
     let checking: AbortController | null = null;
     const check = async () => {
       if (document.visibilityState !== "visible" || active.current) return;
@@ -67,7 +77,7 @@ export default function KernelSnapshotPanel({
       setVisible(false);
       const unconfirmed = () => {
         if (hasSnapshot.current) setMessage(hiddenMessage);
-        hide();
+        discardCheckedSnapshot();
       };
       try {
         const response = await fetch(sessionCheckUrl, {
@@ -86,7 +96,7 @@ export default function KernelSnapshotPanel({
           } else if (unavailableStatus(session.snapshotStatus)) {
             setCapability(session.snapshotStatus);
             setMessage(null);
-            hide();
+            discardCheckedSnapshot();
           } else if (session.snapshotStatus !== "ready") {
             unconfirmed();
           } else if (
@@ -265,6 +275,7 @@ export default function KernelSnapshotPanel({
         {message ?? capabilityMessages[capability ?? "ready"]}
       </p>
       <button
+        ref={readButton}
         type="button"
         aria-disabled={loading}
         onClick={() => void refresh()}
@@ -290,7 +301,11 @@ export default function KernelSnapshotPanel({
       >
         Next pages
       </button>
-      {snapshot && <KernelLineage snapshot={snapshot} visible={visible} />}
+      {snapshot && (
+        <div ref={lineage}>
+          <KernelLineage snapshot={snapshot} visible={visible} />
+        </div>
+      )}
     </section>
   );
 }
