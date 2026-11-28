@@ -1629,12 +1629,22 @@ it.skipIf(!existsSync(chrome))(
       let approvals = 0;
       const reviewStarted = Promise.withResolvers();
       const releaseReview = Promise.withResolvers();
+      const reviewStartedWhileChecking = Promise.withResolvers();
+      const releaseReviewWhileChecking = Promise.withResolvers();
       let reviewRequests = 0;
       await page.route("**/api/kernel/owner-review", async (route) => {
         if (++reviewRequests === 1) {
           reviewStarted.resolve();
           await releaseReview.promise;
           return route.fulfill({ status: 503 });
+        }
+        if (reviewRequests === 2) {
+          reviewStartedWhileChecking.resolve();
+          await releaseReviewWhileChecking.promise;
+          return route.fulfill({
+            status: 409,
+            json: { error: "Unresolved command; inspect history" },
+          });
         }
         return route.fulfill({
           json: {
@@ -1714,6 +1724,48 @@ it.skipIf(!existsSync(chrome))(
       await page
         .getByText("Review unavailable; no approval was sent.")
         .waitFor();
+      expect(await hasFocus(reviewControl)).toBe(true);
+      await reviewControl.press("Enter");
+      const releaseCheckAfterReview = Promise.withResolvers();
+      const heldCheckAfterReview = async (route) => {
+        await releaseCheckAfterReview.promise;
+        await route.fallback();
+      };
+      await page.route(sessionCheckPath, heldCheckAfterReview);
+      try {
+        await reviewStartedWhileChecking.promise;
+        const progress = page
+          .getByRole("status")
+          .filter({ hasText: "Reading current review evidence." });
+        await progress.waitFor();
+        const liveNode = await progress.elementHandle();
+        await switchVisibility("visible");
+        await reviewControl.waitFor({ state: "hidden" });
+        releaseReviewWhileChecking.resolve();
+        await page
+          .getByText(
+            "A previous command is unresolved; inspect command history. No approval was sent.",
+            { exact: true },
+          )
+          .waitFor({ state: "attached" });
+        const exposed = await liveNode.evaluate(
+          (node) =>
+            node.isConnected &&
+            !node.closest("[hidden]") &&
+            /previous command is unresolved/i.test(node.textContent),
+        );
+        expect(exposed).toBe(true);
+        expect(
+          await page.getByRole("button", { name: "Confirm approval" }).count(),
+        ).toBe(0);
+        expect(await reviewControl.isVisible()).toBe(false);
+        expect(approvals).toBe(0);
+      } finally {
+        releaseReviewWhileChecking.resolve();
+        releaseCheckAfterReview.resolve();
+      }
+      await reviewControl.waitFor();
+      await page.unroute(sessionCheckPath, heldCheckAfterReview);
       expect(await hasFocus(reviewControl)).toBe(true);
       await reviewControl.press("Enter");
       await page.getByText(/Review these exact values/).waitFor();

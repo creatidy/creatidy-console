@@ -927,6 +927,13 @@ function KernelApprovalPanel({
 
   return (
     <>
+      <p role="status">
+        {review
+          ? visible
+            ? "Review these exact values before confirming. The producer may refuse stale or unauthorized requests."
+            : "Approval review prepared. Waiting for the session check before showing the values."
+          : preparationMessage}
+      </p>
       <section aria-label="Review approval" hidden={!visible}>
         <h3>Review approval</h3>
         <p>
@@ -959,11 +966,6 @@ function KernelApprovalPanel({
         >
           Review exact approval
         </button>
-        <p role="status">
-          {review
-            ? "Review these exact values before confirming. The producer may refuse stale or unauthorized requests."
-            : preparationMessage}
-        </p>
         {review && (
           <>
             <p>Bound program: {scope}</p>
