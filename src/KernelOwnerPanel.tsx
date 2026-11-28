@@ -477,7 +477,11 @@ function KernelApprovalPanel({
       setPreparationMessage("");
     };
     const visibility = () => {
-      if (document.visibilityState !== "visible") clear();
+      if (document.visibilityState === "visible") historyNavigation.restore();
+      else {
+        historyNavigation.remember();
+        clear();
+      }
     };
     document.addEventListener("visibilitychange", visibility);
     return () => {

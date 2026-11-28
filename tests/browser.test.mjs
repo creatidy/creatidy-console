@@ -1187,19 +1187,29 @@ it.skipIf(!existsSync(chrome))(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
       const readsBeforeClosure = snapshotReads;
-      for (const moveFocus of [false, true]) {
+      for (const [index, failReturn, moveFocus] of [
+        [0, false, false],
+        [1, true, false],
+        [2, true, true],
+      ]) {
         const started = Promise.withResolvers();
         const release = Promise.withResolvers();
         const heldReturn = async (route) => {
           started.resolve();
           await release.promise;
-          await route.fallback();
+          if (failReturn) await route.abort("failed");
+          else await route.fallback();
         };
         await lineage.focus();
         await switchVisibility("hidden");
         await lineage.waitFor({ state: "detached" });
         await page.route(sessionCheckPath, heldReturn);
-        const resumed = page.waitForResponse(`${origin}${sessionCheckUrl}`);
+        const resumed = failReturn
+          ? page.waitForEvent(
+              "requestfailed",
+              (request) => request.url() === `${origin}${sessionCheckUrl}`,
+            )
+          : page.waitForResponse(`${origin}${sessionCheckUrl}`);
         try {
           await switchVisibility("visible");
           await started.promise;
@@ -1217,7 +1227,7 @@ it.skipIf(!existsSync(chrome))(
             .poll(() => hasFocus(initialRead), { timeout: 2000 })
             .toBe(true);
         }
-        expect(snapshotReads).toBe(readsBeforeClosure + Number(moveFocus));
+        expect(snapshotReads).toBe(readsBeforeClosure + index);
         await initialRead.press("Enter");
         await lineage.waitFor();
       }
@@ -1230,13 +1240,13 @@ it.skipIf(!existsSync(chrome))(
       );
       await unavailable.waitFor({ timeout: 3000 });
       expect(await page.getByText("Sampled work units").count()).toBe(0);
-      expect(snapshotReads).toBe(readsBeforeClosure + 2);
+      expect(snapshotReads).toBe(readsBeforeClosure + 3);
       expect(
         await hasFocus(page.getByRole("button", { name: "Read snapshot" })),
       ).toBe(true);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await unavailable.waitFor();
-      expect(snapshotReads).toBe(readsBeforeClosure + 3);
+      expect(snapshotReads).toBe(readsBeforeClosure + 4);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(await unavailable.isVisible()).toBe(true);
@@ -1831,6 +1841,21 @@ it.skipIf(!existsSync(chrome))(
       }
       await journal.press("Enter");
       await receiptControl.waitFor();
+      const historyHeading = page.getByRole("heading", {
+        name: "Command history",
+      });
+      for (const moveFocus of [false, true]) {
+        await receiptControl.focus();
+        await switchVisibility("hidden");
+        await receiptControl.waitFor({ state: "detached" });
+        expect(await hasFocus(historyHeading)).toBe(false);
+        if (moveFocus) await journal.focus();
+        await switchVisibility("visible");
+        expect(await hasFocus(moveFocus ? journal : historyHeading)).toBe(true);
+        expect(await receiptControl.count()).toBe(0);
+        await journal.press("Enter");
+        await receiptControl.waitFor();
+      }
       const replayStarted = Promise.withResolvers();
       const releaseReplay = Promise.withResolvers();
       await page.route("**/api/kernel/owner-replay", async (route) => {
@@ -1844,9 +1869,6 @@ it.skipIf(!existsSync(chrome))(
       await page
         .getByRole("button", { name: "Check original receipt" })
         .press("Enter");
-      const historyHeading = page.getByRole("heading", {
-        name: "Command history",
-      });
       try {
         await replayStarted.promise;
         expect(await hasFocus(historyHeading)).toBe(true);

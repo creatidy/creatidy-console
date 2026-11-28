@@ -21,9 +21,8 @@ export function useNavigationFocus(
     document.addEventListener("focusin", discard);
     return () => document.removeEventListener("focusin", discard);
   }, []);
-  useLayoutEffect(() => {
-    if (!settled || !previous.current || document.visibilityState !== "visible")
-      return;
+  const restore = () => {
+    if (!previous.current || document.visibilityState !== "visible") return;
     const key = previous.current;
     discard();
     if (document.activeElement !== document.body) return;
@@ -38,6 +37,9 @@ export function useNavigationFocus(
         !element.closest("[hidden]"),
     );
     (target ?? fallback.current)?.focus();
+  };
+  useLayoutEffect(() => {
+    if (settled) restore();
   }, [settled, attribute]);
-  return { scope, fallback, remember, discard };
+  return { scope, fallback, remember, discard, restore };
 }

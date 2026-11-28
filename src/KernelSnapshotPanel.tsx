@@ -52,6 +52,15 @@ export default function KernelSnapshotPanel({
     const forgetFocus = () => {
       restoreOnReturn = false;
     };
+    const restoreFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      const focused = document.activeElement;
+      const needsFallback =
+        lineage.current?.contains(focused) ||
+        (restoreOnReturn && focused === document.body);
+      forgetFocus();
+      if (needsFallback) readButton.current?.focus();
+    };
     const hide = () => {
       generation.current++;
       active.current?.abort();
@@ -64,11 +73,7 @@ export default function KernelSnapshotPanel({
       setLoading(false);
     };
     const discardCheckedSnapshot = () => {
-      if (
-        document.visibilityState === "visible" &&
-        lineage.current?.contains(document.activeElement)
-      )
-        readButton.current?.focus();
+      restoreFocus();
       hide();
     };
     let checking: AbortController | null = null;
@@ -95,16 +100,6 @@ export default function KernelSnapshotPanel({
         } else {
           const session = response.ok ? await response.json() : null;
           if (current !== generation.current) return;
-          if (
-            restoreOnReturn &&
-            !controller.signal.aborted &&
-            session?.authenticated === true &&
-            document.visibilityState === "visible"
-          ) {
-            forgetFocus();
-            if (document.activeElement === document.body)
-              readButton.current?.focus();
-          }
           if (controller.signal.aborted || session?.authenticated !== true) {
             unconfirmed();
           } else if (unavailableStatus(session.snapshotStatus)) {
@@ -117,6 +112,7 @@ export default function KernelSnapshotPanel({
             document.visibilityState === "visible" &&
             !controller.signal.aborted
           ) {
+            if (restoreOnReturn) restoreFocus();
             setCapability("ready");
             setVisible(hasSnapshot.current);
           }
