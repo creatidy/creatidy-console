@@ -313,7 +313,9 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
           open={factsOpen}
           onToggle={(event) => setFactsOpen(event.currentTarget.open)}
         >
-          <summary>Inspect Router observations</summary>
+          <summary data-navigation-focus="router-observations">
+            Inspect Router observations
+          </summary>
           {activity === null && (
             <>
               <h3>Resources</h3>

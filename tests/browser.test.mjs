@@ -1541,6 +1541,11 @@ it.skipIf(!existsSync(chrome))(
       });
       const scopeStarted = Promise.withResolvers();
       const releaseScope = Promise.withResolvers();
+      const releaseScopeCheck = Promise.withResolvers();
+      const heldScopeCheck = async (route) => {
+        await releaseScopeCheck.promise;
+        await route.fallback();
+      };
       const heldScope = async (route) => {
         scopeStarted.resolve();
         await releaseScope.promise;
@@ -1560,7 +1565,12 @@ it.skipIf(!existsSync(chrome))(
       try {
         await scopeControl.press("Enter");
         await scopeStarted.promise;
-        await page.getByText("Reading approval scope.").waitFor();
+        const readingScope = page
+          .getByRole("status")
+          .filter({ hasText: "Reading approval scope." });
+        await readingScope.waitFor();
+        const scopeStatusNode = await readingScope.elementHandle();
+        await page.route(sessionCheckPath, heldScopeCheck);
         const cancelled = page.waitForEvent(
           "requestfailed",
           (request) => request.url() === `${origin}/api/kernel/approval-scope`,
@@ -1569,6 +1579,17 @@ it.skipIf(!existsSync(chrome))(
         // the timer, without racing the scope request's own read deadline.
         await switchVisibility("visible");
         await cancelled;
+        await scopeControl.waitFor({ state: "detached" });
+        expect(
+          await scopeStatusNode.evaluate(
+            (node) =>
+              node.isConnected &&
+              node.textContent ===
+                "Approval scope read interrupted. Inspect it again.",
+          ),
+        ).toBe(true);
+        expect(await page.locator("pre").count()).toBe(0);
+        releaseScopeCheck.resolve();
         await scopeControl.waitFor();
         expect(await hasFocus(scopeControl)).toBe(true);
         expect(await page.getByText("Reading approval scope.").count()).toBe(0);
@@ -1581,6 +1602,8 @@ it.skipIf(!existsSync(chrome))(
           0,
         );
       } finally {
+        releaseScopeCheck.resolve();
+        await page.unroute(sessionCheckPath, heldScopeCheck);
         releaseScope.resolve();
         await page.unroute("**/api/kernel/approval-scope", heldScope);
       }
@@ -2714,9 +2737,40 @@ it.skipIf(!existsSync(chrome))(
           ),
         )
         .toBe(true);
-      await page.route("**/api/router", (route) => route.abort("failed"));
-      await page.clock.fastForward(10000);
-      await page.getByRole("button", { name: "Retry Router status" }).waitFor();
+      for (const moveFocus of [false, true]) {
+        const routerCheckStarted = Promise.withResolvers();
+        const releaseRouterCheck = Promise.withResolvers();
+        const failRouterCheck = async (route) => {
+          routerCheckStarted.resolve();
+          await releaseRouterCheck.promise;
+          await route.abort("failed");
+        };
+        await page.route("**/api/router", failRouterCheck);
+        await routerObservation.focus();
+        try {
+          await page.clock.fastForward(10000);
+          await routerCheckStarted.promise;
+          await routerObservation.waitFor({ state: "detached" });
+          if (moveFocus) await previousPages.focus();
+        } finally {
+          releaseRouterCheck.resolve();
+        }
+        await page
+          .getByRole("button", { name: "Retry Router status" })
+          .waitFor();
+        expect(
+          await hasFocus(
+            moveFocus
+              ? previousPages
+              : page.getByRole("heading", { name: "Router observer" }),
+          ),
+        ).toBe(true);
+        await page.unroute("**/api/router", failRouterCheck);
+        if (!moveFocus) {
+          await page.clock.fastForward(10000);
+          await routerObservation.waitFor();
+        }
+      }
       expect(await page.getByText("resource-a", { exact: false }).count()).toBe(
         0,
       );

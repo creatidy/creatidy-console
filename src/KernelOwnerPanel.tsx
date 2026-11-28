@@ -396,7 +396,6 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
           >
             Inspect approval scope
           </button>
-          <p role="status">{scopeStatus}</p>
           {approvalScope && (
             <>
               <p>Approval scope SHA-256: {approvalScope.digest}</p>
@@ -409,6 +408,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
           )}
         </>
       )}
+      <p role="status">{scopeStatus}</p>
       <KernelApprovalPanel
         visible={!!proposal && canApprove && visible && status === "connected"}
         scope={proposal?.scope ?? ""}
