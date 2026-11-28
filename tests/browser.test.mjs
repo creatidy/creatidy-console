@@ -1615,7 +1615,9 @@ it.skipIf(!existsSync(chrome))(
       const scopeStarted = Promise.withResolvers();
       const releaseScope = Promise.withResolvers();
       const releaseScopeCheck = Promise.withResolvers();
+      const scopeCheckStarted = Promise.withResolvers();
       const heldScopeCheck = async (route) => {
+        scopeCheckStarted.resolve();
         await releaseScopeCheck.promise;
         await route.fallback();
       };
@@ -1643,7 +1645,7 @@ it.skipIf(!existsSync(chrome))(
           .filter({ hasText: "Reading approval scope." });
         await readingScope.waitFor();
         const scopeStatusNode = await readingScope.elementHandle();
-        await page.route(sessionCheckPath, heldScopeCheck);
+        await page.route("**/api/kernel/session-check", heldScopeCheck);
         const cancelled = page.waitForEvent(
           "requestfailed",
           (request) => request.url() === `${origin}/api/kernel/approval-scope`,
@@ -1651,6 +1653,7 @@ it.skipIf(!existsSync(chrome))(
         // A visible reconciliation uses the same cached authorization check as
         // the timer, without racing the scope request's own read deadline.
         await switchVisibility("visible");
+        await scopeCheckStarted.promise;
         await cancelled;
         await scopeControl.waitFor({ state: "detached" });
         expect(
@@ -1658,7 +1661,7 @@ it.skipIf(!existsSync(chrome))(
             (node) =>
               node.isConnected &&
               node.textContent ===
-                "Approval scope read interrupted. Inspect it again.",
+                "Approval scope read interrupted. Inspect it again when the proposal is available.",
           ),
         ).toBe(true);
         expect(await page.locator("pre").count()).toBe(0);
@@ -1668,7 +1671,9 @@ it.skipIf(!existsSync(chrome))(
         expect(await page.getByText("Reading approval scope.").count()).toBe(0);
         expect(
           await page
-            .getByText("Approval scope read interrupted. Inspect it again.")
+            .getByText(
+              "Approval scope read interrupted. Inspect it again when the proposal is available.",
+            )
             .count(),
         ).toBe(1);
         expect(await page.getByText("discarded scope response").count()).toBe(
@@ -1676,9 +1681,63 @@ it.skipIf(!existsSync(chrome))(
         );
       } finally {
         releaseScopeCheck.resolve();
-        await page.unroute(sessionCheckPath, heldScopeCheck);
+        await page.unroute("**/api/kernel/session-check", heldScopeCheck);
         releaseScope.resolve();
         await page.unroute("**/api/kernel/approval-scope", heldScope);
+      }
+      const startedScopeBeforeHide = Promise.withResolvers();
+      const releaseScopeBeforeHide = Promise.withResolvers();
+      const holdScopeBeforeHide = async (route) => {
+        startedScopeBeforeHide.resolve();
+        await releaseScopeBeforeHide.promise;
+        await route.abort("failed").catch(() => {});
+      };
+      const failScopeReturn = (route) => route.abort("failed");
+      await page.route("**/api/kernel/approval-scope", holdScopeBeforeHide);
+      await scopeControl.press("Enter");
+      try {
+        await startedScopeBeforeHide.promise;
+        await switchVisibility("hidden");
+        await page.route("**/api/kernel/session-check", failScopeReturn);
+        await switchVisibility("visible");
+        const retryAfterScope = page.getByRole("button", {
+          name: "Retry Kernel proposal",
+        });
+        await retryAfterScope.waitFor();
+        expect(
+          await page
+            .getByRole("status")
+            .filter({ hasText: "Approval scope read interrupted." })
+            .count(),
+        ).toBe(1);
+        expect(
+          await page
+            .getByText(
+              "Retry Kernel proposal before inspecting the scope again.",
+            )
+            .count(),
+        ).toBe(1);
+        expect(await page.getByText("Reading approval scope.").count()).toBe(0);
+        expect(await scopeControl.count()).toBe(0);
+        await page.unroute("**/api/kernel/session-check", failScopeReturn);
+        await retryAfterScope.press("Enter");
+        await scopeControl.waitFor();
+        expect(
+          await page
+            .getByRole("status")
+            .filter({ hasText: "Approval scope read interrupted." })
+            .count(),
+        ).toBe(1);
+        expect(
+          await page
+            .getByText(
+              "Retry Kernel proposal before inspecting the scope again.",
+            )
+            .count(),
+        ).toBe(0);
+      } finally {
+        releaseScopeBeforeHide.resolve();
+        await page.unroute("**/api/kernel/approval-scope", holdScopeBeforeHide);
       }
       await page.route("**/api/kernel/approval-scope", (route) =>
         route.fulfill({

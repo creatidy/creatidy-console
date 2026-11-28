@@ -20,6 +20,8 @@ const checkingReceipt =
 const unknownCheckOutcome =
   "The outcome remains unknown; do not issue a new command blindly.";
 const emptyHistoryMessage = "No command entries are retained in this history.";
+const scopeInterrupted =
+  "Approval scope read interrupted. Inspect it again when the proposal is available.";
 const submittingApproval =
   "Submitting approval; a lost reply cannot prove its outcome.";
 const interruptedApproval =
@@ -71,10 +73,13 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
   useEffect(() => {
     const hide = () => {
       scopeGeneration.current++;
+      const wasReading = scopeRequest.current !== undefined;
       scopeRequest.current?.abort();
       scopeRequest.current = undefined;
       setApprovalScope(undefined);
-      setScopeStatus("");
+      setScopeStatus((current) =>
+        wasReading || current === scopeInterrupted ? scopeInterrupted : "",
+      );
     };
     const visibility = () => {
       if (document.visibilityState !== "visible") hide();
@@ -92,12 +97,14 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       if (scopeRequest.current) {
         scopeRequest.current.abort();
         scopeRequest.current = undefined;
-        setScopeStatus("Approval scope read interrupted. Inspect it again.");
+        setScopeStatus(scopeInterrupted);
       }
     }
     if (status !== "connected") {
       setApprovalScope(undefined);
-      setScopeStatus("");
+      setScopeStatus((current) =>
+        current === scopeInterrupted ? current : "",
+      );
     }
   }, [visible, status]);
 
@@ -431,6 +438,11 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
         </>
       )}
       <p role="status">{scopeStatus}</p>
+      {scopeStatus === scopeInterrupted &&
+        status === "disconnected" &&
+        !retrying && (
+          <p>Retry Kernel proposal before inspecting the scope again.</p>
+        )}
       <KernelApprovalPanel
         visible={!!proposal && canApprove && visible && status === "connected"}
         proposalCheckFailed={status === "disconnected" && !retrying}
