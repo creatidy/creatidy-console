@@ -1714,6 +1714,7 @@ it.skipIf(!existsSync(chrome))(
       expect(approvals).toBe(2);
       const journalStarted = Promise.withResolvers();
       const releaseJournal = Promise.withResolvers();
+      let omitCheckedCommand = false;
       await page.route("**/api/kernel/owner-journal", async (route) => {
         journalStarted.resolve();
         await releaseJournal.promise;
@@ -1751,7 +1752,10 @@ it.skipIf(!existsSync(chrome))(
                 },
                 receipt: null,
               },
-            ],
+            ].filter(
+              (entry) =>
+                !omitCheckedCommand || entry.commandId !== "synthetic-command",
+            ),
           },
         });
       });
@@ -1982,6 +1986,40 @@ it.skipIf(!existsSync(chrome))(
       expect(await receiptNotice.getAttribute("aria-describedby")).toBe(
         "kernel-outcome-subject",
       );
+      const refusedReplay = (route) =>
+        route.fulfill({ json: { kind: "terminal-refusal" } });
+      await page.route("**/api/kernel/owner-replay", refusedReplay);
+      await receiptControl.press("Enter");
+      const refusal = page.getByText(
+        /Kernel refused this approval before execution/,
+      );
+      const lookupStatus = page
+        .getByRole("status")
+        .filter({ hasText: "Previous outcome check:" });
+      await lookupStatus.waitFor();
+      expect(await refusal.count()).toBe(0);
+      expect(await lookupStatus.textContent()).toContain(
+        "Inspect command history for the matching entry.",
+      );
+      expect(await outcomeSubject.count()).toBe(0);
+      omitCheckedCommand = true;
+      await journal.press("Enter");
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      expect(await receiptControl.count()).toBe(0);
+      expect(await refusal.count()).toBe(0);
+      expect(await outcomeSubject.count()).toBe(0);
+      omitCheckedCommand = false;
+      await journal.press("Enter");
+      await receiptControl.waitFor();
+      expect(await refusal.count()).toBe(1);
+      expect(await outcomeSubject.getByText(/Do not retry it/).count()).toBe(1);
+      expect(await outcomeSubject.locator("code").textContent()).toBe(
+        '"synthetic-command"',
+      );
+      expect(await lookupStatus.getAttribute("aria-describedby")).toBe(
+        "kernel-outcome-subject",
+      );
+      await page.unroute("**/api/kernel/owner-replay", refusedReplay);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       await page.clock.fastForward(10000);

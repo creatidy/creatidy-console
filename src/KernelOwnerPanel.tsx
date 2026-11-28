@@ -19,6 +19,8 @@ const checkingReceipt =
   "Checking the exact original command on its original channel.";
 const unknownCheckOutcome =
   "The outcome remains unknown; do not issue a new command blindly.";
+const staleApprovalRefusal =
+  "Kernel refused this approval before execution because its revision was stale. Do not retry it. A new approval requires a fresh review.";
 
 function isCheckingOutcome(message: string) {
   return message === readingDisposition || message === checkingReceipt;
@@ -893,7 +895,7 @@ function KernelApprovalPanel({
       }
       if (response.status === 409) {
         setMessage(
-          "No authorized outcome check is available for this pending command.",
+          "No authorized outcome was available. Inspect command history for the matching entry.",
         );
         return;
       }
@@ -904,7 +906,7 @@ function KernelApprovalPanel({
         result.kind === "historical-receipt-shape"
           ? "A historical receipt was returned; it is not proof of current authority or an effect."
           : result.kind === "terminal-refusal"
-            ? "Kernel refused this approval before execution because its revision was stale. Do not retry it. A new approval requires a fresh review."
+            ? staleApprovalRefusal
             : result.kind === "intent-recorded"
               ? "Kernel recorded the intent without a receipt. The outcome remains unknown."
               : unknownCheckOutcome,
@@ -922,6 +924,7 @@ function KernelApprovalPanel({
     history?.some((entry) => entry.commandId === checkedCommand)
       ? checkedCommand
       : undefined;
+  const checkedRefusal = message === staleApprovalRefusal;
 
   return (
     <>
@@ -1012,6 +1015,7 @@ function KernelApprovalPanel({
           {visibleCheckedCommand !== undefined && (
             <span id="kernel-outcome-subject">
               Command <code>{JSON.stringify(visibleCheckedCommand)}</code>.{" "}
+              {checkedRefusal && `${staleApprovalRefusal} `}
             </span>
           )}
           <span
@@ -1027,7 +1031,9 @@ function KernelApprovalPanel({
               (isCheckingOutcome(message)
                 ? "Outcome check: "
                 : "Previous outcome check: ")}
-            {message}
+            {checkedRefusal
+              ? "Inspect command history for the matching entry."
+              : message}
           </span>
         </p>
         <p role="status">{historyMessage}</p>
