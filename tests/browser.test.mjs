@@ -1755,6 +1755,52 @@ it.skipIf(!existsSync(chrome))(
         .getByRole("button", { name: "Inspect approval scope" })
         .click();
       await page.getByText(/Approval scope received/).waitFor();
+      const scopeSuccess = page.getByText(/Approval scope received/);
+      const scopeDigest = page.getByText(
+        `Approval scope SHA-256: ${"b".repeat(64)}`,
+        { exact: true },
+      );
+      await scopeDigest.waitFor();
+      for (const _ of [1, 2]) {
+        const checkStarted = Promise.withResolvers();
+        const releaseCheck = Promise.withResolvers();
+        const holdCompletedScopeCheck = async (route) => {
+          checkStarted.resolve();
+          await releaseCheck.promise;
+          await route.fallback();
+        };
+        await page.route(
+          "**/api/kernel/session-check",
+          holdCompletedScopeCheck,
+        );
+        try {
+          await page.clock.fastForward(10000);
+          await checkStarted.promise;
+          await scopeDigest.waitFor({ state: "detached" });
+          expect(await scopeSuccess.count()).toBe(0);
+          expect(
+            await page
+              .getByText(
+                "Approval scope evidence is temporarily hidden while Console checks the session.",
+              )
+              .count(),
+          ).toBe(1);
+        } finally {
+          releaseCheck.resolve();
+          await page.unroute(
+            "**/api/kernel/session-check",
+            holdCompletedScopeCheck,
+          );
+        }
+        await scopeDigest.waitFor();
+        expect(
+          await page
+            .getByRole("status")
+            .filter({ hasText: "Approval scope received" })
+            .count(),
+        ).toBe(0);
+        expect(await scopeSuccess.count()).toBe(1);
+      }
       expect(await page.locator("pre").count()).toBe(2);
       expect(await page.locator("pre img").count()).toBe(0);
       expect(await page.evaluate(() => window.ownerInjected)).toBeUndefined();

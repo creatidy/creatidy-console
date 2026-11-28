@@ -22,6 +22,8 @@ const unknownCheckOutcome =
 const emptyHistoryMessage = "No command entries are retained in this history.";
 const scopeInterrupted =
   "Approval scope read interrupted. Inspect it again when the proposal is available.";
+const scopeReceived =
+  "Approval scope received. It may have changed; this is not an approval.";
 const submittingApproval =
   "Submitting approval; a lost reply cannot prove its outcome.";
 const interruptedApproval =
@@ -98,7 +100,8 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
         scopeRequest.current.abort();
         scopeRequest.current = undefined;
         setScopeStatus(scopeInterrupted);
-      }
+      } else
+        setScopeStatus((current) => (current === scopeReceived ? "" : current));
     }
     if (status !== "connected") {
       setApprovalScope(undefined);
@@ -169,9 +172,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       )
         return;
       setApprovalScope({ digest: result.digest, text: result.text });
-      setScopeStatus(
-        "Approval scope received. It may have changed; this is not an approval.",
-      );
+      setScopeStatus(scopeReceived);
     } catch {
       if (current === scopeGeneration.current)
         setScopeStatus(
@@ -427,6 +428,7 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
           </button>
           {approvalScope && (
             <>
+              {scopeStatus !== scopeReceived && <p>{scopeReceived}</p>}
               <p>Approval scope SHA-256: {approvalScope.digest}</p>
               <p>
                 The scope is untrusted producer data. A digest does not verify
@@ -437,7 +439,15 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
           )}
         </>
       )}
-      <p role="status">{scopeStatus}</p>
+      <p role="status">
+        {scopeStatus === scopeReceived && !visible ? "" : scopeStatus}
+      </p>
+      {approvalScope && !visible && status === "connected" && (
+        <p>
+          Approval scope evidence is temporarily hidden while Console checks the
+          session.
+        </p>
+      )}
       {scopeStatus === scopeInterrupted &&
         status === "disconnected" &&
         !retrying && (
