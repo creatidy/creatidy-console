@@ -1474,11 +1474,17 @@ it.skipIf(!existsSync(chrome))(
       let ownerContended = true;
       const busyRetryStarted = Promise.withResolvers();
       const releaseBusyRetry = Promise.withResolvers();
+      const foregroundProposalStarted = Promise.withResolvers();
+      const releaseForegroundProposal = Promise.withResolvers();
       await page.route("**/api/kernel/owner", async (route) => {
         proposalReads++;
         if (proposalReads === 2) {
           busyRetryStarted.resolve();
           await releaseBusyRetry.promise;
+        }
+        if (proposalReads === 3) {
+          foregroundProposalStarted.resolve();
+          await releaseForegroundProposal.promise;
         }
         if (ownerContended)
           return route.fulfill({
@@ -1527,6 +1533,22 @@ it.skipIf(!existsSync(chrome))(
         releaseBusyRetry.resolve();
       }
       await retryProposal.waitFor();
+      expect(await hasFocus(retryProposal)).toBe(true);
+      try {
+        await retryProposal.focus();
+        await switchVisibility("hidden");
+        await switchVisibility("visible");
+        await foregroundProposalStarted.promise;
+        expect(await retryProposal.getAttribute("aria-disabled")).toBe("true");
+        expect(await hasFocus(retryProposal)).toBe(true);
+        await page.keyboard.press("Enter");
+        expect(proposalReads).toBe(3);
+        expect(await page.locator("pre").count()).toBe(0);
+      } finally {
+        releaseForegroundProposal.resolve();
+      }
+      await retryProposal.waitFor();
+      await page.getByText(/Kernel read busy/).waitFor();
       expect(await hasFocus(retryProposal)).toBe(true);
       ownerContended = false;
       await retryProposal.press("Enter");
@@ -2693,7 +2715,7 @@ it.skipIf(!existsSync(chrome))(
         ),
       ).toBe(true);
       expect(checks).toBe(2);
-      expect(proposalReads).toBe(3);
+      expect(proposalReads).toBe(4);
       expect(await forgeLink.isVisible()).toBe(false);
       await page.unroute("**/api/kernel/session-check");
       const retryCacheRead = Promise.withResolvers();
@@ -2727,7 +2749,7 @@ it.skipIf(!existsSync(chrome))(
       }
       await page.getByText(hostile, { exact: false }).first().waitFor();
       expect(await hasFocus(movedFocus)).toBe(true);
-      expect(proposalReads).toBe(3);
+      expect(proposalReads).toBe(4);
       await page.unroute("**/api/kernel/session-check", failThenHold);
 
       // The first outage hides the evidence. Later passive checks must keep
@@ -2785,7 +2807,7 @@ it.skipIf(!existsSync(chrome))(
           page.getByRole("heading", { name: "Kernel owner actions" }),
         ),
       ).toBe(true);
-      expect(proposalReads).toBe(3);
+      expect(proposalReads).toBe(4);
       let releaseCheck;
       let checkStarted;
       const started = new Promise((resolve) => {

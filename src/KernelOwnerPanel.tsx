@@ -197,7 +197,9 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       if (timer) clearTimeout(timer);
       setVisible(false);
     };
-    const check = async (explicitRetry = false) => {
+    const check = async (
+      intent: "initial" | "passive" | "foreground" | "retry",
+    ) => {
       hide();
       if (document.visibilityState !== "visible") return;
       const current = generation;
@@ -205,9 +207,8 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       const active = controller;
       const signal = active.signal;
       const timeout = setTimeout(() => active.abort(), 11000);
-      // Keep the outage notice and Retry control stable during cached polls.
-      setRetrying(explicitRetry);
-      if (!cached && !explicitRetry) setStatus("checking");
+      // Keep Retry mounted during foreground reads, even before a proposal is cached.
+      setRetrying(intent === "retry" || (intent === "foreground" && !cached));
       try {
         if (!cached) {
           const response = await fetch("/api/kernel/owner", {
@@ -218,7 +219,8 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
             if (current === generation) expired();
             return;
           }
-          if (current !== generation || signal.aborted) return;
+          if (current !== generation) return;
+          signal.throwIfAborted();
           if (response.status === 503) {
             setStatus("busy");
             return;
@@ -262,6 +264,11 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
             result.status === "unsupported" ||
             result.status === "invalid"
           ) {
+            if (
+              result.status !== "disconnected" &&
+              document.activeElement === retryButton.current
+            )
+              navigation.fallback.current?.focus();
             setStatus(result.status);
             return;
           } else throw new Error();
@@ -290,13 +297,13 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
         setCanApprove(cached.canApprove);
         setStatus("connected");
         setVisible(true);
-        timer = setTimeout(() => void check(), 10000);
+        timer = setTimeout(() => void check("passive"), 10000);
       } catch {
         if (current === generation) {
           disclosureOpen.current = false;
           setStatus("disconnected");
           if (cached && document.visibilityState === "visible")
-            timer = setTimeout(() => void check(), 10000);
+            timer = setTimeout(() => void check("passive"), 10000);
         }
       } finally {
         clearTimeout(timeout);
@@ -304,15 +311,15 @@ export default function KernelOwnerPanel({ expired }: { expired: () => void }) {
       }
     };
     const visibility = () => {
-      if (document.visibilityState === "visible") void check();
+      if (document.visibilityState === "visible") void check("foreground");
       else {
         hide();
         setRetrying(false);
       }
     };
     document.addEventListener("visibilitychange", visibility);
-    retryProposal.current = () => void check(true);
-    void check();
+    retryProposal.current = () => void check("retry");
+    void check("initial");
     return () => {
       hide();
       retryProposal.current = undefined;
