@@ -55,7 +55,7 @@ export default function MiSnapshotPanel({
     if (!visible || !restoreEvidenceFocus.current) return;
     restoreEvidenceFocus.current = false;
     if (document.activeElement === document.body)
-      evidenceSummary.current?.focus({ preventScroll: true });
+      evidenceSummary.current?.focus();
   }, [visible]);
 
   function resetDisclosure() {

@@ -669,6 +669,7 @@ it.skipIf(!existsSync(chrome))(
         await page.clock.fastForward(10000);
         await startedDisclosureCheck;
         await disclosure.waitFor({ state: "detached" });
+        await page.evaluate(() => window.scrollTo(0, 0));
         expect(
           await page
             .getByText(
@@ -687,6 +688,12 @@ it.skipIf(!existsSync(chrome))(
           focused: document.activeElement === node,
         })),
       ).toEqual({ open: true, focused: true });
+      expect(
+        await disclosure.evaluate((node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.top >= 0 && rect.bottom <= window.innerHeight;
+        }),
+      ).toBe(true);
       await page
         .getByLabel("Previous offline snapshot (optional, maximum 256 KiB)")
         .setInputFiles(file);
@@ -2124,12 +2131,28 @@ it.skipIf(!existsSync(chrome))(
       ).toBe(0);
       expect(await hasFocus(receiptControl)).toBe(true);
       // Do not let an unrelated history check erase a newer command outcome.
+      const preSubmissionJournal = (route) =>
+        route.fulfill({ json: { status: "available", commands: [] } });
+      await page.route("**/api/kernel/owner-journal", preSubmissionJournal);
+      await journal.press("Enter");
+      const oldEmptyHistory = historyRegion.getByText(
+        "No command entries are retained in this history.",
+        { exact: true },
+      );
+      await oldEmptyHistory.waitFor();
+      await page.unroute("**/api/kernel/owner-journal", preSubmissionJournal);
       await reviewControl.press("Enter");
       await page
         .getByRole("button", { name: "Confirm approval" })
         .press("Enter");
       const unknownApproval = page.getByText(/Approval outcome is unknown/);
       await unknownApproval.waitFor();
+      expect(await oldEmptyHistory.count()).toBe(0);
+      expect(
+        await hasFocus(
+          historyRegion.getByRole("heading", { name: "Command history" }),
+        ),
+      ).toBe(true);
       expect(approvals).toBe(3);
       await reviewControl.press("Enter");
       const reviewInstruction = page.getByText(/Review these exact values/);

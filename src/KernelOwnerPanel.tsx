@@ -728,6 +728,9 @@ function KernelApprovalPanel({
     setCheckedCommand(undefined);
     if (document.activeElement === confirmControl.current)
       historyHeading.current?.focus();
+    setHistory(undefined);
+    setHistoryVisible(false);
+    setHistoryMessage("");
     setReview(undefined);
     setPending(true);
     setMessage(submittingApproval);
