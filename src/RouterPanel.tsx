@@ -2,6 +2,8 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { RouterView } from "../server/router.ts";
 import { useNavigationFocus } from "./useNavigationFocus.ts";
 
+type ReadIntent = "passive" | "retry" | "refresh";
+
 const descriptions: Record<RouterView["status"], string> = {
   unconfigured:
     "Not configured. Add a local observer connection using the Console command line.",
@@ -18,21 +20,45 @@ const descriptions: Record<RouterView["status"], string> = {
     "The local Router configuration is invalid or has unsafe permissions.",
 };
 
+const summaries: Record<RouterView["status"], string> = {
+  unconfigured: "Router observer is not configured.",
+  configured: "Router has not been observed yet.",
+  connected: "Router observation available.",
+  denied: "Router observer access denied; no cached facts shown.",
+  disconnected: "Router unavailable; any retained observations are last known.",
+  unsupported: "Unsupported Router observation; no cached facts shown.",
+  configuration_error: "Check the local Router observer configuration.",
+};
+
+const busyInstruction =
+  "Router did not queue a refresh. Check Router status if unavailable, then retry the refresh.";
+
+function staleCount(view: RouterView | null) {
+  return (
+    view?.facts?.resources.filter((resource) => resource.freshness === "stale")
+      .length ?? 0
+  );
+}
+
 export default function RouterPanel({ expired }: { expired: () => void }) {
   const [view, setView] = useState<
     (RouterView & { refreshUnconfirmed: boolean }) | null
   >(null);
-  const [activity, setActivity] = useState<"read" | "refresh" | null>(null);
+  const [activity, setActivity] = useState<ReadIntent | null>(null);
   const [readFailed, setReadFailed] = useState(false);
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [factsOpen, setFactsOpen] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  const busyAnnouncementPending = useRef(false);
+  const lastAnnouncement = useRef("");
   const active = useRef<AbortController | null>(null);
   const navigation = useNavigationFocus(activity === null);
   // Only a previously accepted observation can be mistaken for a new one.
   const uncertainObservation = useRef<string | null>(null);
 
-  async function load(refresh = false) {
+  async function load(intent: ReadIntent = "passive") {
     if (document.visibilityState !== "visible") return;
+    const refresh = intent === "refresh";
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
@@ -67,6 +93,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
           return null;
         }
         if (post && response.status === 503) {
+          busyAnnouncementPending.current = true;
           setRefreshBusy(true);
           await response.body?.cancel();
           return null;
@@ -85,9 +112,26 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       }
     };
     navigation.remember();
-    setActivity(refresh ? "refresh" : "read");
+    setAnnouncement(
+      refresh
+        ? "Requesting a Router observation."
+        : intent === "retry"
+          ? "Checking Router status again."
+          : "",
+    );
+    setActivity(intent);
+    const announce = (message: string, key = message) => {
+      if (busyAnnouncementPending.current) {
+        busyAnnouncementPending.current = false;
+        setAnnouncement(`${busyInstruction} ${message}`);
+      } else if (intent !== "passive" || key !== lastAnnouncement.current) {
+        setAnnouncement(message);
+      }
+      lastAnnouncement.current = key;
+    };
     try {
       if (refresh) {
+        busyAnnouncementPending.current = false;
         setRefreshBusy(false);
         // Keep the baseline even if the POST is interrupted, or the cache
         // cannot be read afterwards. Only producer evidence can resolve it.
@@ -103,16 +147,28 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       if (!next || !applicable()) return;
       if (next.observation !== uncertainObservation.current)
         uncertainObservation.current = null;
+      const refreshUnconfirmed =
+        next.status === "connected" && uncertainObservation.current !== null;
+      navigation.remember();
       setView({
         ...next,
-        refreshUnconfirmed:
-          next.status === "connected" && uncertainObservation.current !== null,
+        refreshUnconfirmed,
       });
       setReadFailed(false);
+      const summary = refreshUnconfirmed
+        ? "New Router observation unconfirmed; displaying last-known facts if available."
+        : summaries[next.status];
+      const stale = staleCount(next);
+      announce(
+        `${summary}${stale ? " The sample includes resources reported stale." : ""}${next.gap ? ` ${next.gap}` : ""}`,
+        JSON.stringify([summary, next.observation, next.gap, stale]),
+      );
     } catch {
       if (applicable()) {
+        navigation.remember();
         setView(null);
         setReadFailed(true);
+        announce("Router status unavailable. Check the Console connection.");
       }
     } finally {
       if (active.current === controller) {
@@ -139,6 +195,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       navigation.remember();
       active.current?.abort();
       active.current = null;
+      setAnnouncement("");
       setView(null);
       setActivity(null);
     };
@@ -152,10 +209,8 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
     };
   }, []);
 
-  const pending = activity === "refresh";
-  const staleResources =
-    view?.facts?.resources.filter((resource) => resource.freshness === "stale")
-      .length ?? 0;
+  const pending = activity === "refresh" || activity === "retry";
+  const staleResources = staleCount(view);
   const canRefresh =
     view !== null &&
     view.status !== "unconfigured" &&
@@ -165,36 +220,43 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       <h2 id="router-heading" tabIndex={-1} ref={navigation.fallback}>
         Router observer
       </h2>
-      {readFailed && (
-        <p role="alert">
+      <div className="visually-hidden" role="status">
+        {announcement}
+      </div>
+      {readFailed && activity === null && (
+        <p>
           Console could not retrieve Router status. Check the application
           connection.
         </p>
       )}
       {refreshBusy && (
-        <p role="status">
-          An earlier Router refresh is still finishing. Retry the refresh to
-          read the new configuration.
+        <p>
+          Your last refresh request was not queued. If you still need a new
+          observation, check Router status before trying the refresh again.
         </p>
       )}
       <button
         type="button"
         aria-disabled={pending}
         onClick={() => {
-          if (!pending) void load(canRefresh);
+          if (!pending) void load(canRefresh ? "refresh" : "retry");
         }}
       >
-        {pending
+        {activity === "refresh"
           ? "Refreshing Router"
-          : canRefresh
-            ? "Refresh Router"
-            : "Retry Router status"}
+          : activity === "retry"
+            ? "Checking Router status"
+            : canRefresh
+              ? "Refresh Router"
+              : "Retry Router status"}
       </button>
       {!view || activity !== null ? (
-        <p>Checking connection configuration and session.</p>
+        !readFailed || activity !== null ? (
+          <p>Checking connection configuration and session.</p>
+        ) : null
       ) : (
         <>
-          <p role="status">
+          <p>
             {view.refreshUnconfirmed
               ? "Console could not confirm a new Router observation."
               : descriptions[view.status]}
@@ -226,7 +288,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               Console and Router hostnames.
             </p>
           )}
-          {view.gap && <p role="status">{view.gap}</p>}
+          {view.gap && <p>{view.gap}</p>}
           {(view.last_known || view.refreshUnconfirmed) && (
             <p>Last-known data follows; it may be stale.</p>
           )}
@@ -252,7 +314,9 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
           open={factsOpen}
           onToggle={(event) => setFactsOpen(event.currentTarget.open)}
         >
-          <summary>Inspect Router observations</summary>
+          <summary data-navigation-focus="router-observations">
+            Inspect Router observations
+          </summary>
           {activity === null && (
             <>
               <h3>Resources</h3>

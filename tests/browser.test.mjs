@@ -118,10 +118,71 @@ it.skipIf(!existsSync(chrome))(
       const context = await browser.newContext();
       const page = await context.newPage();
       await page.clock.install();
+      const hasFocus = (locator) =>
+        locator.evaluate((node) => node === document.activeElement);
+      const assertReflow = async () => {
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+        ).toBe(page.viewportSize().width);
+      };
+      await page.route("**/api/session", (route) => route.abort("failed"));
       await page.goto(origin);
+      await page
+        .getByRole("alert")
+        .getByText(/Console is disconnected/)
+        .waitFor();
+      expect(
+        await page.getByText("Checking the local application session.").count(),
+      ).toBe(0);
+      await page.keyboard.press("Tab");
+      const skipLink = page.getByRole("link", { name: "Skip to main content" });
+      expect(await hasFocus(skipLink)).toBe(true);
+      await page.keyboard.press("Enter");
+      expect(await hasFocus(page.getByRole("main"))).toBe(true);
+      await page.unroute("**/api/session");
+      await page.keyboard.press("Tab");
+      expect(
+        await hasFocus(page.getByRole("button", { name: "Try again" })),
+      ).toBe(true);
+      await page.keyboard.press("Enter");
       await page
         .getByRole("heading", { name: "Set up your console" })
         .waitFor();
+      expect(
+        await hasFocus(
+          page.getByRole("heading", { name: "Set up your console" }),
+        ),
+      ).toBe(true);
+      const slowStart = await context.newPage();
+      const releaseSession = Promise.withResolvers();
+      await slowStart.route("**/api/session", async (route) => {
+        await releaseSession.promise;
+        await route.continue();
+      });
+      await slowStart.goto(origin);
+      const startupSkip = slowStart.getByRole("link", {
+        name: "Skip to main content",
+      });
+      try {
+        await startupSkip.waitFor({ state: "attached" });
+        await slowStart.keyboard.press("Tab");
+        expect(await hasFocus(startupSkip)).toBe(true);
+        expect(
+          await slowStart
+            .getByRole("button", { name: "Try again" })
+            .isDisabled(),
+        ).toBe(true);
+      } finally {
+        releaseSession.resolve();
+      }
+      await slowStart
+        .getByRole("heading", { name: "Set up your console" })
+        .waitFor();
+      expect(await hasFocus(startupSkip)).toBe(true);
+      await slowStart.close();
+      await page.bringToFront();
+      await page.setViewportSize({ width: 320, height: 640 });
+      await assertReflow();
       expect(
         await page.evaluate(() =>
           fetch("/api/application").then((response) => response.status),
@@ -133,29 +194,30 @@ it.skipIf(!existsSync(chrome))(
         .fill("synthetic-owner-password");
       await page
         .getByLabel("Confirm owner password")
-        .fill("synthetic-owner-password");
+        .fill("synthetic-mismatched-password");
+      await page.getByRole("button", { name: "Create owner" }).press("Enter");
+      await page
+        .getByRole("alert")
+        .getByText("Passwords do not match.")
+        .waitFor();
+      const confirmation = page.getByLabel("Confirm owner password");
+      expect(await hasFocus(confirmation)).toBe(true);
+      expect(await confirmation.getAttribute("aria-invalid")).toBe("true");
+      expect(await confirmation.getAttribute("aria-describedby")).toBe(
+        "session-error",
+      );
+      await confirmation.fill("synthetic-owner-password");
+      expect(await confirmation.getAttribute("aria-invalid")).toBeNull();
+      expect(await page.getByText("Passwords do not match.").count()).toBe(0);
       await page.getByRole("button", { name: "Create owner" }).click();
       await page.getByRole("heading", { name: "Sign in" }).waitFor();
+      expect(
+        await hasFocus(page.getByRole("heading", { name: "Sign in" })),
+      ).toBe(true);
       expect(existsSync(join(state, "bootstrap-token"))).toBe(false);
       await page
         .getByLabel("Owner password", { exact: true })
         .fill("synthetic-owner-password");
-      const [loginResponse] = await Promise.all([
-        page.waitForResponse(
-          (response) =>
-            response.url() === `${origin}/api/login` &&
-            response.request().method() === "POST",
-          { timeout: 5000 },
-        ),
-        page.getByRole("button", { name: "Sign in" }).click(),
-      ]);
-      expect(loginResponse.status()).toBe(200);
-      await page.getByRole("heading", { name: "Your console" }).waitFor();
-      await page.getByRole("heading", { name: "Operator overview" }).waitFor();
-      await page
-        .getByText(/No supported local Kernel snapshot capability/)
-        .waitFor();
-      await page.getByText("No offline file inspected.").waitFor();
       const switchVisibility = (value) =>
         page.evaluate((value) => {
           Object.defineProperty(document, "visibilityState", {
@@ -164,6 +226,73 @@ it.skipIf(!existsSync(chrome))(
           });
           document.dispatchEvent(new Event("visibilitychange"));
         }, value);
+      const loginStarted = Promise.withResolvers();
+      const releaseLogin = Promise.withResolvers();
+      const heldLogin = async (route) => {
+        loginStarted.resolve();
+        await releaseLogin.promise;
+        await route.continue();
+      };
+      await page.route("**/api/login", heldLogin);
+      const loginResponse = page.waitForResponse(`${origin}/api/login`);
+      await page.getByRole("button", { name: "Sign in" }).press("Enter");
+      try {
+        await loginStarted.promise;
+        await switchVisibility("hidden");
+      } finally {
+        releaseLogin.resolve();
+      }
+      expect((await loginResponse).status()).toBe(200);
+      await page.unroute("**/api/login", heldLogin);
+      await page.getByRole("heading", { name: "Your console" }).waitFor();
+      expect(
+        await hasFocus(page.getByRole("heading", { name: "Your console" })),
+      ).toBe(false);
+      await switchVisibility("visible");
+      await page.getByRole("heading", { name: "Operator overview" }).waitFor();
+      await page
+        .getByText(/No supported local Kernel snapshot capability/)
+        .waitFor();
+      await page.getByText("No offline file inspected.").waitFor();
+      expect(
+        await hasFocus(page.getByRole("heading", { name: "Your console" })),
+      ).toBe(true);
+      await page.emulateMedia({
+        forcedColors: "active",
+        reducedMotion: "reduce",
+      });
+      for (const [linkName, headingName] of [
+        ["Resources", "Router observer"],
+        ["Work and decisions", "Kernel snapshot"],
+        ["Offline evidence", "Model Intelligence offline file"],
+        ["Proposal and command history", "Kernel owner actions"],
+      ]) {
+        await page
+          .getByRole("link", { name: linkName, exact: true })
+          .press("Enter");
+        const heading = page.getByRole("heading", {
+          name: headingName,
+          exact: true,
+        });
+        expect(await hasFocus(heading)).toBe(true);
+        expect(
+          await heading.evaluate((node) => getComputedStyle(node).outlineStyle),
+        ).toBe("solid");
+      }
+      const ax = await page.getByRole("main").ariaSnapshot();
+      for (const entry of [
+        'heading "Your console" [level=1]',
+        'navigation "Operator views"',
+        'region "Router observer"',
+        'region "Kernel snapshot"',
+        'region "Model Intelligence offline file"',
+        'region "Kernel owner actions"',
+        'heading "Command history" [level=3]',
+      ])
+        expect(ax).toContain(entry);
+      await assertReflow();
+      await page.emulateMedia({ forcedColors: null, reducedMotion: null });
+      await page.setViewportSize({ width: 1280, height: 720 });
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(
@@ -357,6 +486,38 @@ it.skipIf(!existsSync(chrome))(
         .getByText(/previous inspected file remains last known/)
         .waitFor();
       await page.getByText(/Unverified file instance/).waitFor();
+      const failMiRecheck = (route) => route.abort("failed");
+      await page.route("**/api/kernel/session-check", failMiRecheck);
+      await page
+        .getByLabel("Select an offline snapshot (maximum 256 KiB)")
+        .setInputFiles({
+          name: "invalid.json",
+          mimeType: "application/json",
+          buffer: Buffer.from("{invalid"),
+        });
+      await page
+        .getByRole("region", { name: "Model Intelligence offline file" })
+        .getByRole("status")
+        .filter({
+          hasText:
+            "The previous result was hidden because the session could not be confirmed.",
+        })
+        .waitFor();
+      expect(
+        await page
+          .getByText(/previous inspected file remains last known/)
+          .count(),
+      ).toBe(0);
+      expect(await page.getByText(/Unverified file instance/).count()).toBe(0);
+      await page.unroute("**/api/kernel/session-check", failMiRecheck);
+      await page
+        .getByLabel("Select an offline snapshot (maximum 256 KiB)")
+        .setInputFiles({
+          name: "synthetic-mi.json",
+          mimeType: "application/json",
+          buffer: Buffer.from(JSON.stringify(mi)),
+        });
+      await page.getByText(/Unverified file instance/).waitFor();
       await page.evaluate(() => {
         const original = window.fetch.bind(window);
         let hold = true;
@@ -482,10 +643,13 @@ it.skipIf(!existsSync(chrome))(
       const disclosure = page.getByText(
         "Untrusted evidence records and reported rights",
       );
-      await disclosure.click();
+      await disclosure.press("Enter");
       expect(await page.getByText(/synthetic-source/).count()).toBeGreaterThan(
         0,
       );
+      await page.setViewportSize({ width: 320, height: 640 });
+      await assertReflow();
+      await page.setViewportSize({ width: 1280, height: 720 });
       expect(await page.evaluate(() => window.miInjected)).toBeUndefined();
       let disclosureCheckStarted;
       let releaseDisclosureCheck;
@@ -505,6 +669,14 @@ it.skipIf(!existsSync(chrome))(
         await page.clock.fastForward(10000);
         await startedDisclosureCheck;
         await disclosure.waitFor({ state: "detached" });
+        await page.evaluate(() => window.scrollTo(0, 0));
+        expect(
+          await page
+            .getByText(
+              "The previous inspection result is temporarily hidden while Console checks the session.",
+            )
+            .count(),
+        ).toBe(1);
       } finally {
         releaseDisclosureCheck();
       }
@@ -516,6 +688,67 @@ it.skipIf(!existsSync(chrome))(
           focused: document.activeElement === node,
         })),
       ).toEqual({ open: true, focused: true });
+      expect(
+        await disclosure.evaluate((node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.top >= 0 && rect.bottom <= window.innerHeight;
+        }),
+      ).toBe(true);
+      const miHeading = page.getByRole("heading", {
+        name: "Model Intelligence offline file",
+      });
+      const moveToTransientKernelControl = () =>
+        page.evaluate(() => {
+          // Model a different view disposing of a control the user just focused.
+          const control = document.createElement("button");
+          control.textContent = "Synthetic transient Kernel control";
+          document
+            .getElementById("kernel-snapshot-heading")
+            .parentElement.append(control);
+          control.focus();
+          if (document.activeElement !== control)
+            throw new Error("Synthetic control did not receive focus");
+          control.remove();
+        });
+      const assertNoMiFocusAfterMove = async (fail) => {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const handled = Promise.withResolvers();
+        const holdAfterFocusMove = async (route) => {
+          started.resolve();
+          await release.promise;
+          try {
+            if (fail) await route.abort("failed");
+            else await route.fallback();
+          } finally {
+            handled.resolve();
+          }
+        };
+        await page.route("**/api/kernel/session-check", holdAfterFocusMove);
+        try {
+          await disclosure.focus();
+          await page.clock.fastForward(10000);
+          await started.promise;
+          await disclosure.waitFor({ state: "detached" });
+          await moveToTransientKernelControl();
+        } finally {
+          release.resolve();
+          await handled.promise;
+          await page.unroute("**/api/kernel/session-check", holdAfterFocusMove);
+        }
+        if (fail) {
+          await page
+            .getByText(
+              "Offline result hidden. Select the file again to inspect it.",
+            )
+            .waitFor();
+          expect(await hasFocus(miHeading)).toBe(false);
+        } else {
+          await disclosure.waitFor();
+          expect(await hasFocus(disclosure)).toBe(false);
+        }
+      };
+      await assertNoMiFocusAfterMove(false);
       await page
         .getByLabel("Previous offline snapshot (optional, maximum 256 KiB)")
         .setInputFiles(file);
@@ -545,6 +778,28 @@ it.skipIf(!existsSync(chrome))(
       expect(await disclosure.evaluate((node) => node.parentElement.open)).toBe(
         false,
       );
+      await disclosure.focus();
+      await page.route("**/api/kernel/session-check", failMiRecheck);
+      await page.clock.fastForward(10000);
+      await page
+        .getByText(
+          "Offline result hidden. Select the file again to inspect it.",
+        )
+        .waitFor();
+      expect(await disclosure.count()).toBe(0);
+      expect(
+        await hasFocus(
+          page.getByRole("heading", {
+            name: "Model Intelligence offline file",
+          }),
+        ),
+      ).toBe(true);
+      await page.unroute("**/api/kernel/session-check", failMiRecheck);
+      await page
+        .getByLabel("Select a current publication snapshot (maximum 256 KiB)")
+        .setInputFiles(unrelated);
+      await disclosure.waitFor();
+      await assertNoMiFocusAfterMove(true);
       await page.reload();
       await page.getByRole("heading", { name: "Your console" }).waitFor();
       expect(await page.getByText(/Comparison of supplied files/).count()).toBe(
@@ -613,9 +868,20 @@ it.skipIf(!existsSync(chrome))(
       expect(
         await page.getByText(`Receipt spec SHA-256: ${"c".repeat(64)}`).count(),
       ).toBe(1);
+      const commandHistory = page.getByRole("region", {
+        name: "Command history",
+        exact: true,
+      });
+      expect(await commandHistory.count()).toBe(1);
       expect(
-        await page.locator('[aria-label="Command history"] img').count(),
-      ).toBe(0);
+        await commandHistory
+          .getByText(
+            'Decision ID: <img src=x onerror="window.journalInjected=1">',
+            { exact: true },
+          )
+          .count(),
+      ).toBe(1);
+      expect(await commandHistory.locator("img").count()).toBe(0);
       expect(await page.evaluate(() => window.journalInjected)).toBeUndefined();
       expect(
         await page
@@ -796,8 +1062,10 @@ it.skipIf(!existsSync(chrome))(
       );
       expect(snapshotReads).toBe(0);
       expect(await page.getByText("Sampled work units").count()).toBe(0);
-      await page.getByRole("button", { name: "Read snapshot" }).click();
+      const initialRead = page.getByRole("button", { name: "Read snapshot" });
+      await initialRead.press("Enter");
       await page.getByText(/Pending owner-decision records: 1\./).waitFor();
+      expect(await hasFocus(initialRead)).toBe(true);
       await page
         .getByText(/Pending review records with an unknown outcome: 1\./)
         .waitFor();
@@ -820,6 +1088,9 @@ it.skipIf(!existsSync(chrome))(
       await page.getByText(/Kernel progress has a recorded gap/).waitFor();
       await lineage.press("Enter");
       await page.getByText('"exact-decision"', { exact: true }).waitFor();
+      await page.setViewportSize({ width: 320, height: 640 });
+      await assertReflow();
+      await page.setViewportSize({ width: 1280, height: 720 });
       await page.getByText(/observed aggregate revision: 4/).waitFor();
       await page
         .getByText(/current specification SHA-256 of the sampled Program/)
@@ -1041,6 +1312,13 @@ it.skipIf(!existsSync(chrome))(
         await previousPages.evaluate((node) => document.activeElement === node),
       ).toBe(true);
       expect(await page.getByText("Sampled work units").count()).toBe(0);
+      expect(
+        await page
+          .getByText(
+            "Snapshot details are temporarily hidden while Console checks the session.",
+          )
+          .count(),
+      ).toBe(1);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await lineage.press("Enter");
       await page.getByText("work_units: 25 total; 24 sampled").waitFor();
@@ -1050,9 +1328,62 @@ it.skipIf(!existsSync(chrome))(
         await Promise.resolve();
       });
       expect(
+        await page
+          .getByText(
+            "Snapshot details are temporarily hidden while Console checks the session.",
+          )
+          .count(),
+      ).toBe(0);
+      expect(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
       const readsBeforeClosure = snapshotReads;
+      for (const [index, failReturn, moveFocus] of [
+        [0, false, false],
+        [1, true, false],
+        [2, true, true],
+      ]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const heldReturn = async (route) => {
+          started.resolve();
+          await release.promise;
+          if (failReturn) await route.abort("failed");
+          else await route.fallback();
+        };
+        await lineage.focus();
+        await switchVisibility("hidden");
+        await lineage.waitFor({ state: "detached" });
+        await page.route(sessionCheckPath, heldReturn);
+        const resumed = failReturn
+          ? page.waitForEvent(
+              "requestfailed",
+              (request) => request.url() === `${origin}${sessionCheckUrl}`,
+            )
+          : page.waitForResponse(`${origin}${sessionCheckUrl}`);
+        try {
+          await switchVisibility("visible");
+          await started.promise;
+          expect(await lineage.count()).toBe(0);
+          expect(await hasFocus(initialRead)).toBe(false);
+          if (moveFocus) await previousPages.focus();
+        } finally {
+          release.resolve();
+        }
+        await resumed;
+        await page.unroute(sessionCheckPath, heldReturn);
+        if (moveFocus) expect(await hasFocus(previousPages)).toBe(true);
+        else {
+          await expect
+            .poll(() => hasFocus(initialRead), { timeout: 2000 })
+            .toBe(true);
+        }
+        expect(snapshotReads).toBe(readsBeforeClosure + index);
+        await initialRead.press("Enter");
+        await lineage.waitFor();
+      }
+      await lineage.press("Enter");
+      expect(await hasFocus(lineage)).toBe(true);
       snapshotStatus = "disconnected";
       await page.clock.fastForward(10000);
       const unavailable = page.getByText(
@@ -1060,10 +1391,13 @@ it.skipIf(!existsSync(chrome))(
       );
       await unavailable.waitFor({ timeout: 3000 });
       expect(await page.getByText("Sampled work units").count()).toBe(0);
-      expect(snapshotReads).toBe(readsBeforeClosure);
+      expect(snapshotReads).toBe(readsBeforeClosure + 3);
+      expect(
+        await hasFocus(page.getByRole("button", { name: "Read snapshot" })),
+      ).toBe(true);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await unavailable.waitFor();
-      expect(snapshotReads).toBe(readsBeforeClosure + 1);
+      expect(snapshotReads).toBe(readsBeforeClosure + 4);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(await unavailable.isVisible()).toBe(true);
@@ -1138,8 +1472,20 @@ it.skipIf(!existsSync(chrome))(
       await page.getByRole("heading", { name: "Your console" }).waitFor();
       let proposalReads = 0;
       let ownerContended = true;
-      await page.route("**/api/kernel/owner", (route) => {
+      const busyRetryStarted = Promise.withResolvers();
+      const releaseBusyRetry = Promise.withResolvers();
+      const foregroundProposalStarted = Promise.withResolvers();
+      const releaseForegroundProposal = Promise.withResolvers();
+      await page.route("**/api/kernel/owner", async (route) => {
         proposalReads++;
+        if (proposalReads === 2) {
+          busyRetryStarted.resolve();
+          await releaseBusyRetry.promise;
+        }
+        if (proposalReads === 3) {
+          foregroundProposalStarted.resolve();
+          await releaseForegroundProposal.promise;
+        }
         if (ownerContended)
           return route.fulfill({
             status: 503,
@@ -1174,11 +1520,38 @@ it.skipIf(!existsSync(chrome))(
       await page
         .getByText(/Kernel proposal unavailable|Kernel read busy/)
         .waitFor();
-      ownerContended = false;
       const retryProposal = page.getByRole("button", {
         name: "Retry Kernel proposal",
       });
-      await retryProposal.click();
+      await retryProposal.press("Enter");
+      try {
+        await busyRetryStarted.promise;
+        expect(await retryProposal.getAttribute("aria-disabled")).toBe("true");
+        expect(await hasFocus(retryProposal)).toBe(true);
+        expect(await page.locator("pre").count()).toBe(0);
+      } finally {
+        releaseBusyRetry.resolve();
+      }
+      await retryProposal.waitFor();
+      expect(await hasFocus(retryProposal)).toBe(true);
+      try {
+        await retryProposal.focus();
+        await switchVisibility("hidden");
+        await switchVisibility("visible");
+        await foregroundProposalStarted.promise;
+        expect(await retryProposal.getAttribute("aria-disabled")).toBe("true");
+        expect(await hasFocus(retryProposal)).toBe(true);
+        await page.keyboard.press("Enter");
+        expect(proposalReads).toBe(3);
+        expect(await page.locator("pre").count()).toBe(0);
+      } finally {
+        releaseForegroundProposal.resolve();
+      }
+      await retryProposal.waitFor();
+      await page.getByText(/Kernel read busy/).waitFor();
+      expect(await hasFocus(retryProposal)).toBe(true);
+      ownerContended = false;
+      await retryProposal.press("Enter");
       await page
         .getByText(
           "Verified proposal received when this view opened; it may have changed. Reload to recheck. Approval requires a fresh review.",
@@ -1325,6 +1698,136 @@ it.skipIf(!existsSync(chrome))(
       expect(
         await page.getByText(/Effective host policy is unknown/).count(),
       ).toBe(1);
+      const scopeControl = page.getByRole("button", {
+        name: "Inspect approval scope",
+      });
+      const scopeStarted = Promise.withResolvers();
+      const releaseScope = Promise.withResolvers();
+      const releaseScopeCheck = Promise.withResolvers();
+      const scopeCheckStarted = Promise.withResolvers();
+      const heldScopeCheck = async (route) => {
+        scopeCheckStarted.resolve();
+        await releaseScopeCheck.promise;
+        await route.fallback();
+      };
+      const heldScope = async (route) => {
+        scopeStarted.resolve();
+        await releaseScope.promise;
+        await route
+          .fulfill({
+            json: {
+              status: "connected",
+              scope: hostile,
+              digest: "b".repeat(64),
+              proposalDigest: "a".repeat(64),
+              text: "discarded scope response",
+            },
+          })
+          .catch(() => {});
+      };
+      await page.route("**/api/kernel/approval-scope", heldScope);
+      try {
+        await scopeControl.press("Enter");
+        await scopeStarted.promise;
+        const readingScope = page
+          .getByRole("status")
+          .filter({ hasText: "Reading approval scope." });
+        await readingScope.waitFor();
+        const scopeStatusNode = await readingScope.elementHandle();
+        await page.route("**/api/kernel/session-check", heldScopeCheck);
+        const cancelled = page.waitForEvent(
+          "requestfailed",
+          (request) => request.url() === `${origin}/api/kernel/approval-scope`,
+        );
+        // A visible reconciliation uses the same cached authorization check as
+        // the timer, without racing the scope request's own read deadline.
+        await switchVisibility("visible");
+        await scopeCheckStarted.promise;
+        await cancelled;
+        await scopeControl.waitFor({ state: "detached" });
+        expect(
+          await scopeStatusNode.evaluate(
+            (node) =>
+              node.isConnected &&
+              node.textContent ===
+                "Approval scope read interrupted. Inspect it again when the proposal is available.",
+          ),
+        ).toBe(true);
+        expect(await page.locator("pre").count()).toBe(0);
+        releaseScopeCheck.resolve();
+        await scopeControl.waitFor();
+        expect(await hasFocus(scopeControl)).toBe(true);
+        expect(await page.getByText("Reading approval scope.").count()).toBe(0);
+        expect(
+          await page
+            .getByText(
+              "Approval scope read interrupted. Inspect it again when the proposal is available.",
+            )
+            .count(),
+        ).toBe(1);
+        expect(await page.getByText("discarded scope response").count()).toBe(
+          0,
+        );
+      } finally {
+        releaseScopeCheck.resolve();
+        await page.unroute("**/api/kernel/session-check", heldScopeCheck);
+        releaseScope.resolve();
+        await page.unroute("**/api/kernel/approval-scope", heldScope);
+      }
+      const startedScopeBeforeHide = Promise.withResolvers();
+      const releaseScopeBeforeHide = Promise.withResolvers();
+      const holdScopeBeforeHide = async (route) => {
+        startedScopeBeforeHide.resolve();
+        await releaseScopeBeforeHide.promise;
+        await route.abort("failed").catch(() => {});
+      };
+      const failScopeReturn = (route) => route.abort("failed");
+      await page.route("**/api/kernel/approval-scope", holdScopeBeforeHide);
+      await scopeControl.press("Enter");
+      try {
+        await startedScopeBeforeHide.promise;
+        await switchVisibility("hidden");
+        await page.route("**/api/kernel/session-check", failScopeReturn);
+        await switchVisibility("visible");
+        const retryAfterScope = page.getByRole("button", {
+          name: "Retry Kernel proposal",
+        });
+        await retryAfterScope.waitFor();
+        expect(
+          await page
+            .getByRole("status")
+            .filter({ hasText: "Approval scope read interrupted." })
+            .count(),
+        ).toBe(1);
+        expect(
+          await page
+            .getByText(
+              "Retry Kernel proposal before inspecting the scope again.",
+            )
+            .count(),
+        ).toBe(1);
+        expect(await page.getByText("Reading approval scope.").count()).toBe(0);
+        expect(await scopeControl.count()).toBe(0);
+        await page.unroute("**/api/kernel/session-check", failScopeReturn);
+        await retryAfterScope.press("Enter");
+        await scopeControl.waitFor();
+        expect(
+          await page
+            .getByRole("status")
+            .filter({ hasText: "Approval scope read interrupted." })
+            .count(),
+        ).toBe(1);
+        expect(
+          await page
+            .getByText(
+              "Retry Kernel proposal before inspecting the scope again.",
+            )
+            .count(),
+        ).toBe(0);
+      } finally {
+        releaseScopeBeforeHide.resolve();
+        await page.unroute("**/api/kernel/approval-scope", holdScopeBeforeHide);
+      }
       await page.route("**/api/kernel/approval-scope", (route) =>
         route.fulfill({
           json: {
@@ -1341,12 +1844,76 @@ it.skipIf(!existsSync(chrome))(
         .getByRole("button", { name: "Inspect approval scope" })
         .click();
       await page.getByText(/Approval scope received/).waitFor();
+      const scopeSuccess = page.getByText(/Approval scope received/);
+      const scopeDigest = page.getByText(
+        `Approval scope SHA-256: ${"b".repeat(64)}`,
+        { exact: true },
+      );
+      await scopeDigest.waitFor();
+      for (const _ of [1, 2]) {
+        const checkStarted = Promise.withResolvers();
+        const releaseCheck = Promise.withResolvers();
+        const holdCompletedScopeCheck = async (route) => {
+          checkStarted.resolve();
+          await releaseCheck.promise;
+          await route.fallback();
+        };
+        await page.route(
+          "**/api/kernel/session-check",
+          holdCompletedScopeCheck,
+        );
+        try {
+          await page.clock.fastForward(10000);
+          await checkStarted.promise;
+          await scopeDigest.waitFor({ state: "detached" });
+          expect(await scopeSuccess.count()).toBe(0);
+          expect(
+            await page
+              .getByText(
+                "Approval scope evidence is temporarily hidden while Console checks the session.",
+              )
+              .count(),
+          ).toBe(1);
+        } finally {
+          releaseCheck.resolve();
+          await page.unroute(
+            "**/api/kernel/session-check",
+            holdCompletedScopeCheck,
+          );
+        }
+        await scopeDigest.waitFor();
+        expect(
+          await page
+            .getByRole("status")
+            .filter({ hasText: "Approval scope received" })
+            .count(),
+        ).toBe(0);
+        expect(await scopeSuccess.count()).toBe(1);
+      }
       expect(await page.locator("pre").count()).toBe(2);
       expect(await page.locator("pre img").count()).toBe(0);
       expect(await page.evaluate(() => window.ownerInjected)).toBeUndefined();
       let approvals = 0;
-      await page.route("**/api/kernel/owner-review", (route) =>
-        route.fulfill({
+      const reviewStarted = Promise.withResolvers();
+      const releaseReview = Promise.withResolvers();
+      const reviewStartedWhileChecking = Promise.withResolvers();
+      const releaseReviewWhileChecking = Promise.withResolvers();
+      let reviewRequests = 0;
+      await page.route("**/api/kernel/owner-review", async (route) => {
+        if (++reviewRequests === 1) {
+          reviewStarted.resolve();
+          await releaseReview.promise;
+          return route.fulfill({ status: 503 });
+        }
+        if (reviewRequests === 2) {
+          reviewStartedWhileChecking.resolve();
+          await releaseReviewWhileChecking.promise;
+          return route.fulfill({
+            status: 409,
+            json: { error: "Unresolved command; inspect history" },
+          });
+        }
+        return route.fulfill({
           json: {
             review: "f".repeat(64),
             scope: hostile,
@@ -1357,8 +1924,8 @@ it.skipIf(!existsSync(chrome))(
             approvalExpiry: "2000000000",
             text: hostile,
           },
-        }),
-      );
+        });
+      });
       await page.route("**/api/kernel/owner", (route) => {
         if (route.request().method() !== "POST") return route.fallback();
         approvals++;
@@ -1370,20 +1937,177 @@ it.skipIf(!existsSync(chrome))(
           return route.fulfill({ status: 503, json: { kind: "not-sent" } });
         return route.fulfill({ json: { kind: "unknown" } });
       });
-      await page.getByLabel("Requested producer expiry").fill("2000000000");
-      await page.getByRole("button", { name: "Review exact approval" }).click();
+      const expiryField = page.getByLabel("Requested producer expiry");
+      const invalidReview = page.getByRole("button", {
+        name: "Review exact approval",
+      });
+      for (const invalid of ["0", "012", "12345678901234567890"]) {
+        await expiryField.fill(invalid);
+        expect(await expiryField.getAttribute("aria-invalid")).toBe("true");
+        expect(await expiryField.getAttribute("aria-describedby")).toContain(
+          "kernel-approval-expiry-error",
+        );
+        expect(
+          await page
+            .getByText("Use 1 to 19 digits, starting with 1 to 9.")
+            .count(),
+        ).toBe(1);
+        await invalidReview.press("Enter");
+        expect(reviewRequests).toBe(0);
+      }
+      await expiryField.fill("9223372036854775808");
+      expect(
+        await page
+          .getByText("Enter a value no greater than 9223372036854775807.")
+          .count(),
+      ).toBe(1);
+      await invalidReview.press("Enter");
+      expect(reviewRequests).toBe(0);
+      const expiredReview = (route) =>
+        route.fulfill({
+          status: 409,
+          json: { error: "Approval deadline expired" },
+        });
+      await page.route("**/api/kernel/owner-review", expiredReview);
+      await expiryField.fill("1");
+      await invalidReview.press("Enter");
+      await page
+        .getByText("The requested expiry has passed. No approval was sent.")
+        .waitFor();
+      expect(await expiryField.getAttribute("aria-invalid")).toBe("true");
+      expect(await hasFocus(expiryField)).toBe(true);
+      await page.unroute("**/api/kernel/owner-review", expiredReview);
+      await expiryField.fill("2000000000");
+      expect(await expiryField.getAttribute("aria-invalid")).toBeNull();
+      const releaseApprovalCheck = Promise.withResolvers();
+      const holdApprovalCheck = async (route) => {
+        await releaseApprovalCheck.promise;
+        await route.fallback();
+      };
+      await page.route("**/api/kernel/session-check", holdApprovalCheck);
+      try {
+        expect(await hasFocus(expiryField)).toBe(true);
+        await page.clock.fastForward(10000);
+        await expiryField.waitFor({ state: "hidden" });
+      } finally {
+        releaseApprovalCheck.resolve();
+      }
+      await expiryField.waitFor();
+      await page.unroute("**/api/kernel/session-check", holdApprovalCheck);
+      expect(await hasFocus(expiryField)).toBe(true);
+      expect(await expiryField.inputValue()).toBe("2000000000");
+      const reviewControl = page.getByRole("button", {
+        name: "Review exact approval",
+      });
+      await reviewControl.press("Enter");
+      try {
+        await reviewStarted.promise;
+        expect(await hasFocus(reviewControl)).toBe(true);
+        expect(await reviewControl.getAttribute("aria-disabled")).toBe("true");
+        const duringReview = Promise.withResolvers();
+        const releaseDuringReview = Promise.withResolvers();
+        const overlap = async (route) => {
+          duringReview.resolve();
+          await releaseDuringReview.promise;
+          await route.fallback();
+        };
+        await page.route("**/api/kernel/session-check", overlap);
+        try {
+          await switchVisibility("visible");
+          await duringReview.promise;
+          await reviewControl.waitFor({ state: "hidden" });
+        } finally {
+          releaseDuringReview.resolve();
+        }
+        await reviewControl.waitFor();
+        await page.unroute("**/api/kernel/session-check", overlap);
+        expect(await hasFocus(reviewControl)).toBe(true);
+        expect(await reviewControl.getAttribute("aria-disabled")).toBe("true");
+        await page.keyboard.press("Enter");
+        expect(reviewRequests).toBe(1);
+      } finally {
+        releaseReview.resolve();
+      }
+      await page
+        .getByText("Review unavailable; no approval was sent.")
+        .waitFor();
+      expect(await hasFocus(reviewControl)).toBe(true);
+      await reviewControl.press("Enter");
+      const releaseCheckAfterReview = Promise.withResolvers();
+      const checkAfterReviewStarted = Promise.withResolvers();
+      const heldCheckAfterReview = async (route) => {
+        checkAfterReviewStarted.resolve();
+        await releaseCheckAfterReview.promise;
+        await route.fallback();
+      };
+      await page.route("**/api/kernel/session-check", heldCheckAfterReview);
+      try {
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+        await reviewStartedWhileChecking.promise;
+        const progress = page
+          .getByRole("status")
+          .filter({ hasText: "Reading current review evidence." });
+        await progress.waitFor();
+        const liveNode = await progress.elementHandle();
+        await switchVisibility("visible");
+        await checkAfterReviewStarted.promise;
+        await reviewControl.waitFor({ state: "hidden" });
+        releaseReviewWhileChecking.resolve();
+        await page
+          .getByText(
+            "A previous command is unresolved; inspect command history. No approval was sent.",
+            { exact: true },
+          )
+          .waitFor({ state: "attached" });
+        const exposed = await liveNode.evaluate(
+          (node) =>
+            node.isConnected &&
+            !node.closest("[hidden]") &&
+            /previous command is unresolved/i.test(node.textContent),
+        );
+        expect(exposed).toBe(true);
+        expect(
+          await page.getByRole("button", { name: "Confirm approval" }).count(),
+        ).toBe(0);
+        expect(await reviewControl.isVisible()).toBe(false);
+        expect(approvals).toBe(0);
+      } finally {
+        releaseReviewWhileChecking.resolve();
+        releaseCheckAfterReview.resolve();
+        await page.clock.resume();
+      }
+      await reviewControl.waitFor();
+      await page.unroute("**/api/kernel/session-check", heldCheckAfterReview);
+      expect(await hasFocus(reviewControl)).toBe(true);
+      await reviewControl.press("Enter");
       await page.getByText(/Review these exact values/).waitFor();
+      expect(await hasFocus(reviewControl)).toBe(true);
+      await page.setViewportSize({ width: 320, height: 640 });
+      await assertReflow();
+      await page.setViewportSize({ width: 1280, height: 720 });
       expect(await page.locator("pre img").count()).toBe(0);
       expect(await page.getByText(/Observed revision: -1/).count()).toBe(1);
-      await page.getByRole("button", { name: "Confirm approval" }).click();
+      await page
+        .getByRole("button", { name: "Confirm approval" })
+        .press("Enter");
       await page.getByText(/No approval was sent/).waitFor();
+      expect(
+        await hasFocus(page.getByRole("heading", { name: "Command history" })),
+      ).toBe(true);
       expect(await page.getByText(/Approval outcome.*unknown/).count()).toBe(0);
       await page.getByRole("button", { name: "Review exact approval" }).click();
       await page.getByRole("button", { name: "Confirm approval" }).click();
       await page.getByText(/Approval outcome is unknown/).waitFor();
       expect(approvals).toBe(2);
-      await page.route("**/api/kernel/owner-journal", (route) =>
-        route.fulfill({
+      const journalStarted = Promise.withResolvers();
+      const releaseJournal = Promise.withResolvers();
+      let omitCheckedCommand = false;
+      let checkedCommandRefused = false;
+      let receiptPending = false;
+      await page.route("**/api/kernel/owner-journal", async (route) => {
+        journalStarted.resolve();
+        await releaseJournal.promise;
+        return route.fulfill({
           json: {
             status: "available",
             commands: [
@@ -1391,7 +2115,8 @@ it.skipIf(!existsSync(chrome))(
                 commandId: "synthetic-command",
                 scope: hostile,
                 action: "approve",
-                outcome: "unknown",
+                outcome: checkedCommandRefused ? "refused" : "unknown",
+                ...(receiptPending ? { receiptPending: true } : {}),
                 approval: {
                   revision: "-1",
                   proposalDigest: "a".repeat(64),
@@ -1400,17 +2125,301 @@ it.skipIf(!existsSync(chrome))(
                   requestedExpiry: "2000000000",
                 },
                 receipt: null,
-                canReplay: true,
+                canReplay: !checkedCommandRefused,
               },
-            ],
+              {
+                commandId: "different-synthetic-command",
+                scope: hostile,
+                action: "approve",
+                outcome: "refused",
+                canReplay: false,
+                approval: {
+                  revision: "0",
+                  proposalDigest: "a".repeat(64),
+                  scopeDigest: "b".repeat(64),
+                  decisionId: "different-decision",
+                  requestedExpiry: "2000000001",
+                },
+                receipt: null,
+              },
+            ].filter(
+              (entry) =>
+                !omitCheckedCommand || entry.commandId !== "synthetic-command",
+            ),
           },
-        }),
-      );
-      await page
-        .getByRole("button", { name: "Inspect command history" })
-        .click();
+        });
+      });
+      const journal = page.getByRole("button", {
+        name: "Inspect command history",
+      });
+      await journal.press("Enter");
+      try {
+        await journalStarted.promise;
+        expect(await hasFocus(journal)).toBe(true);
+        expect(await journal.getAttribute("aria-disabled")).toBe("true");
+        await page
+          .getByRole("status")
+          .filter({ hasText: "Reading command history." })
+          .waitFor();
+        await page.keyboard.press("Enter");
+      } finally {
+        releaseJournal.resolve();
+      }
       await page.getByText(/outcome unknown; do not retry blindly/).waitFor();
-      await page.route("**/api/kernel/owner-replay", (route) => {
+      const historyRegion = page.getByRole("region", {
+        name: "Command history",
+        exact: true,
+      });
+      const historyCaveat = historyRegion.getByText(
+        "Command history is local evidence, not proof of current authority or effects.",
+        { exact: true },
+      );
+      expect(await historyCaveat.isVisible()).toBe(true);
+      expect(
+        await historyRegion
+          .getByRole("status")
+          .filter({ hasText: "Command history read." })
+          .count(),
+      ).toBe(1);
+      expect(await hasFocus(journal)).toBe(true);
+      expect(await journal.isEnabled()).toBe(true);
+      const receiptControl = page.getByRole("button", {
+        name: "Check original receipt",
+      });
+      const releaseHistoryCheck = Promise.withResolvers();
+      const holdHistoryCheck = async (route) => {
+        await releaseHistoryCheck.promise;
+        await route.fallback();
+      };
+      await page.route("**/api/kernel/session-check", holdHistoryCheck);
+      try {
+        await receiptControl.focus();
+        await page.clock.fastForward(10000);
+        await receiptControl.waitFor({ state: "detached" });
+        expect(await historyCaveat.count()).toBe(0);
+      } finally {
+        releaseHistoryCheck.resolve();
+      }
+      await receiptControl.waitFor();
+      await page.unroute("**/api/kernel/session-check", holdHistoryCheck);
+      expect(await historyCaveat.isVisible()).toBe(true);
+      expect(
+        await historyRegion
+          .getByRole("status")
+          .filter({
+            hasText: /Command history read|Command history is local evidence/,
+          })
+          .count(),
+      ).toBe(0);
+      expect(await hasFocus(receiptControl)).toBe(true);
+      // Do not let an unrelated history check erase a newer command outcome.
+      const preSubmissionJournal = (route) =>
+        route.fulfill({ json: { status: "available", commands: [] } });
+      await page.route("**/api/kernel/owner-journal", preSubmissionJournal);
+      await journal.press("Enter");
+      const oldEmptyHistory = historyRegion.getByText(
+        "No command entries are retained in this history.",
+        { exact: true },
+      );
+      await oldEmptyHistory.waitFor();
+      await page.unroute("**/api/kernel/owner-journal", preSubmissionJournal);
+      await reviewControl.press("Enter");
+      await page
+        .getByRole("button", { name: "Confirm approval" })
+        .press("Enter");
+      const unknownApproval = page.getByText(/Approval outcome is unknown/);
+      await unknownApproval.waitFor();
+      expect(await oldEmptyHistory.count()).toBe(0);
+      expect(
+        await hasFocus(
+          historyRegion.getByRole("heading", { name: "Command history" }),
+        ),
+      ).toBe(true);
+      expect(approvals).toBe(3);
+      await reviewControl.press("Enter");
+      const reviewInstruction = page.getByText(/Review these exact values/);
+      const confirmApproval = page.getByRole("button", {
+        name: "Confirm approval",
+      });
+      await reviewInstruction.waitFor();
+      expect(await confirmApproval.count()).toBe(1);
+      const reviewStatus = page.getByRole("status").filter({
+        hasText: /Approval review prepared|Review these exact values/,
+      });
+      const readyStatus = await reviewStatus.textContent();
+      for (const _ of [1, 2]) {
+        const pollStarted = Promise.withResolvers();
+        const releasePoll = Promise.withResolvers();
+        const holdPoll = async (route) => {
+          pollStarted.resolve();
+          await releasePoll.promise;
+          await route.fallback();
+        };
+        await page.route("**/api/kernel/session-check", holdPoll);
+        try {
+          await page.clock.fastForward(10000);
+          await pollStarted.promise;
+          await page
+            .getByText(
+              /Waiting for the session check before showing the values/,
+            )
+            .waitFor();
+          expect(await reviewStatus.textContent()).toBe(readyStatus);
+          expect(await confirmApproval.count()).toBe(0);
+        } finally {
+          releasePoll.resolve();
+          await page.unroute("**/api/kernel/session-check", holdPoll);
+        }
+        await confirmApproval.waitFor();
+        expect(await reviewStatus.textContent()).toBe(readyStatus);
+      }
+      const holdPreparedCheck = Promise.withResolvers();
+      const releasePreparedCheck = Promise.withResolvers();
+      const failedPreparedCheck = async (route) => {
+        holdPreparedCheck.resolve();
+        await releasePreparedCheck.promise;
+        await route.abort("failed");
+      };
+      await page.route("**/api/kernel/session-check", failedPreparedCheck);
+      try {
+        await switchVisibility("visible");
+        await holdPreparedCheck.promise;
+        await page
+          .getByText(/Waiting for the session check before showing the values/)
+          .waitFor();
+        expect(await confirmApproval.count()).toBe(0);
+      } finally {
+        releasePreparedCheck.resolve();
+      }
+      const recoverPrepared = page.getByRole("button", {
+        name: "Retry Kernel proposal",
+      });
+      await recoverPrepared.waitFor();
+      expect(
+        await page
+          .getByText(/Waiting for the session check before showing the values/)
+          .count(),
+      ).toBe(0);
+      expect(
+        await page
+          .getByText(
+            /Approval review hidden because the session could not be confirmed/,
+          )
+          .count(),
+      ).toBe(1);
+      expect(await confirmApproval.count()).toBe(0);
+      await page.unroute("**/api/kernel/session-check", failedPreparedCheck);
+      await recoverPrepared.press("Enter");
+      await reviewInstruction.waitFor();
+      expect(await confirmApproval.count()).toBe(1);
+      await journal.press("Enter");
+      await receiptControl.waitFor();
+      expect(await confirmApproval.count()).toBe(0);
+      expect(await reviewInstruction.count()).toBe(0);
+      expect(await unknownApproval.count()).toBe(1);
+      expect(approvals).toBe(3);
+      for (const moveFocus of [false, true]) {
+        const recheckStarted = Promise.withResolvers();
+        const releaseRecheck = Promise.withResolvers();
+        const failedRecheck = async (route) => {
+          recheckStarted.resolve();
+          await releaseRecheck.promise;
+          await route.abort("failed").catch(() => {});
+        };
+        await page.route("**/api/kernel/session-check", failedRecheck);
+        try {
+          await receiptControl.focus();
+          await page.clock.fastForward(10000);
+          await recheckStarted.promise;
+          await receiptControl.waitFor({ state: "detached" });
+          if (moveFocus) {
+            await journal.focus();
+            releaseRecheck.resolve();
+          } else {
+            await page.clock.fastForward(5000);
+          }
+          const historyRegion = page.getByRole("region", {
+            name: "Command history",
+            exact: true,
+          });
+          await historyRegion
+            .getByRole("status")
+            .filter({
+              hasText:
+                "Command history unavailable. Inspect command history again.",
+            })
+            .waitFor({ timeout: 2000 });
+          expect(await receiptControl.count()).toBe(0);
+          expect(await unknownApproval.count()).toBe(1);
+          expect(
+            await hasFocus(
+              moveFocus
+                ? journal
+                : historyRegion.getByRole("heading", {
+                    name: "Command history",
+                  }),
+            ),
+          ).toBe(true);
+        } finally {
+          releaseRecheck.resolve();
+          await page.unroute("**/api/kernel/session-check", failedRecheck);
+        }
+        await journal.press("Enter");
+        await receiptControl.waitFor();
+      }
+      const cancelledJournalStarted = Promise.withResolvers();
+      const releaseCancelledJournal = Promise.withResolvers();
+      const delayedJournal = async (route) => {
+        cancelledJournalStarted.resolve();
+        await releaseCancelledJournal.promise;
+        await route.fallback().catch(() => {});
+      };
+      await page.route("**/api/kernel/owner-journal", delayedJournal);
+      try {
+        await journal.press("Enter");
+        await cancelledJournalStarted.promise;
+        await page.getByText("Reading command history.").waitFor();
+        await switchVisibility("hidden");
+        await switchVisibility("visible");
+        expect(await journal.isEnabled()).toBe(true);
+        expect(await receiptControl.count()).toBe(0);
+        expect(await page.getByText("Reading command history.").count()).toBe(
+          0,
+        );
+        expect(
+          await page
+            .getByText(
+              "Command history read interrupted. Inspect command history again.",
+            )
+            .count(),
+        ).toBe(1);
+        expect(await unknownApproval.count()).toBe(1);
+      } finally {
+        releaseCancelledJournal.resolve();
+        await page.unroute("**/api/kernel/owner-journal", delayedJournal);
+      }
+      await journal.press("Enter");
+      await receiptControl.waitFor();
+      const historyHeading = page.getByRole("heading", {
+        name: "Command history",
+      });
+      for (const moveFocus of [false, true]) {
+        await receiptControl.focus();
+        await switchVisibility("hidden");
+        await receiptControl.waitFor({ state: "detached" });
+        expect(await hasFocus(historyHeading)).toBe(false);
+        if (moveFocus) await journal.focus();
+        await switchVisibility("visible");
+        expect(await hasFocus(moveFocus ? journal : historyHeading)).toBe(true);
+        expect(await receiptControl.count()).toBe(0);
+        await journal.press("Enter");
+        await receiptControl.waitFor();
+      }
+      const replayStarted = Promise.withResolvers();
+      const releaseReplay = Promise.withResolvers();
+      await page.route("**/api/kernel/owner-replay", async (route) => {
+        replayStarted.resolve();
+        await releaseReplay.promise;
         expect(route.request().postDataJSON()).toEqual({
           commandId: "synthetic-command",
         });
@@ -1418,12 +2427,270 @@ it.skipIf(!existsSync(chrome))(
       });
       await page
         .getByRole("button", { name: "Check original receipt" })
-        .click();
+        .press("Enter");
+      try {
+        await replayStarted.promise;
+        expect(await hasFocus(historyHeading)).toBe(true);
+      } finally {
+        releaseReplay.resolve();
+      }
       await page.getByText(/A historical receipt was returned/).waitFor();
+      expect(await hasFocus(historyHeading)).toBe(true);
+      await journal.press("Enter");
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      const receiptNotice = page
+        .getByRole("status")
+        .filter({ hasText: "A historical receipt was returned" });
+      const outcomeSubject = page.locator("#kernel-outcome-subject");
+      const receiptStatusText = await receiptNotice.textContent();
+      expect(receiptStatusText).toContain("Previous outcome check:");
+      expect(await receiptNotice.getAttribute("aria-describedby")).toBe(
+        "kernel-outcome-subject",
+      );
+      expect(await outcomeSubject.locator("code").textContent()).toBe(
+        '"synthetic-command"',
+      );
+      const historyOnlyStarted = Promise.withResolvers();
+      const releaseHistoryOnly = Promise.withResolvers();
+      let reconcilingChecks = 0;
+      const holdHistoryOnly = async (route) => {
+        // The proposal check dispatched first succeeds; the history check
+        // stays pending, so only the history authorization is unsettled.
+        if (++reconcilingChecks === 1) return route.fallback();
+        historyOnlyStarted.resolve();
+        await releaseHistoryOnly.promise;
+        await route.fallback();
+      };
+      await page.route("**/api/kernel/session-check", holdHistoryOnly);
+      try {
+        await page.clock.fastForward(10000);
+        await historyOnlyStarted.promise;
+        await page
+          .getByText(/command different-synthetic-command/)
+          .waitFor({ state: "detached" });
+        await scopeControl.waitFor();
+        expect(await outcomeSubject.count()).toBe(0);
+        expect(await receiptNotice.textContent()).toBe(receiptStatusText);
+      } finally {
+        releaseHistoryOnly.resolve();
+        await page.unroute("**/api/kernel/session-check", holdHistoryOnly);
+      }
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      await switchVisibility("hidden");
+      await page
+        .getByText(/command different-synthetic-command/)
+        .waitFor({ state: "detached" });
+      expect(await outcomeSubject.count()).toBe(0);
+      await switchVisibility("visible");
+      await scopeControl.waitFor();
+      expect(await outcomeSubject.count()).toBe(0);
+      expect(await receiptNotice.textContent()).toBe(receiptStatusText);
+      await journal.press("Enter");
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      expect(await outcomeSubject.locator("code").textContent()).toBe(
+        '"synthetic-command"',
+      );
+      expect(await receiptNotice.getAttribute("aria-describedby")).toBe(
+        "kernel-outcome-subject",
+      );
+      const unavailableReplay = (route) => route.fulfill({ status: 409 });
+      await page.route("**/api/kernel/owner-replay", unavailableReplay);
+      await receiptControl.press("Enter");
+      const lookupStatus = page
+        .getByRole("status")
+        .filter({ hasText: "Previous outcome check:" });
+      await lookupStatus
+        .filter({ hasText: "No authorized outcome was available." })
+        .waitFor();
+      expect(await lookupStatus.textContent()).not.toContain("refused");
+      expect(await outcomeSubject.count()).toBe(0);
+      await page.unroute("**/api/kernel/owner-replay", unavailableReplay);
+      await journal.press("Enter");
+      await receiptControl.waitFor();
+      const refusedReplay = (route) => {
+        checkedCommandRefused = true;
+        return route.fulfill({ json: { kind: "terminal-refusal" } });
+      };
+      await page.route("**/api/kernel/owner-replay", refusedReplay);
+      await receiptControl.press("Enter");
+      await lookupStatus.waitFor();
+      const assertKnownRefusal = async () => {
+        const text = await lookupStatus.textContent();
+        expect(text).toContain(
+          "Kernel refused the previously checked approval before execution",
+        );
+        expect(text).toContain("Do not retry that approval.");
+        expect(text).toContain(
+          "Inspect command history for the matching entry.",
+        );
+      };
+      await assertKnownRefusal();
+      expect(await outcomeSubject.count()).toBe(0);
+      const failedJournal = (route) => route.fulfill({ status: 503 });
+      await page.route("**/api/kernel/owner-journal", failedJournal);
+      await journal.press("Enter");
+      await page
+        .getByText("Command history unavailable.", { exact: true })
+        .waitFor();
+      await assertKnownRefusal();
+      expect(await outcomeSubject.count()).toBe(0);
+      await page.unroute("**/api/kernel/owner-journal", failedJournal);
+      const emptyJournal = (route) =>
+        route.fulfill({ json: { status: "available", commands: [] } });
+      await page.route("**/api/kernel/owner-journal", emptyJournal);
+      const emptyHistory = page.getByText(
+        "No command entries are retained in this history.",
+        { exact: true },
+      );
+      await journal.press("Enter");
+      await page
+        .getByText(
+          /Command history is local evidence|No command entries are retained/,
+        )
+        .waitFor();
+      expect(await emptyHistory.count()).toBe(1);
+      expect(
+        await page
+          .getByRole("region", { name: "Command history" })
+          .locator("ul")
+          .count(),
+      ).toBe(0);
+      await page.unroute("**/api/kernel/owner-journal", emptyJournal);
+      for (const failEmptyCheck of [false, true]) {
+        const emptyCheckHeld = Promise.withResolvers();
+        const releaseEmptyCheck = Promise.withResolvers();
+        let checks = 0;
+        const checkEmptyHistory = async (route) => {
+          if (++checks === 1) return route.fallback();
+          emptyCheckHeld.resolve();
+          await releaseEmptyCheck.promise;
+          if (failEmptyCheck) await route.abort("failed");
+          else await route.fallback();
+        };
+        await page.route("**/api/kernel/session-check", checkEmptyHistory);
+        try {
+          await page.clock.fastForward(10000);
+          await emptyCheckHeld.promise;
+          expect(await emptyHistory.count()).toBe(0);
+          expect(
+            await page
+              .getByText(
+                "Command history is temporarily hidden while Console checks the session.",
+              )
+              .count(),
+          ).toBe(1);
+          await assertKnownRefusal();
+        } finally {
+          releaseEmptyCheck.resolve();
+          await page.unroute("**/api/kernel/session-check", checkEmptyHistory);
+        }
+        if (failEmptyCheck) {
+          await page
+            .getByText(
+              "Command history unavailable. Inspect command history again.",
+            )
+            .waitFor();
+          expect(await emptyHistory.count()).toBe(0);
+        } else {
+          await emptyHistory.waitFor();
+        }
+      }
+      omitCheckedCommand = true;
+      await journal.press("Enter");
+      await page.getByText(/command different-synthetic-command/).waitFor();
+      expect(await receiptControl.count()).toBe(0);
+      await assertKnownRefusal();
+      expect(await outcomeSubject.count()).toBe(0);
+      omitCheckedCommand = false;
+      await journal.press("Enter");
+      await outcomeSubject.waitFor();
+      await assertKnownRefusal();
+      expect(await outcomeSubject.locator("code").textContent()).toBe(
+        '"synthetic-command"',
+      );
+      expect(await lookupStatus.getAttribute("aria-describedby")).toBe(
+        "kernel-outcome-subject",
+      );
+      await page.unroute("**/api/kernel/owner-replay", refusedReplay);
+      receiptPending = true;
+      checkedCommandRefused = false;
+      await journal.press("Enter");
+      await page.getByText(/verified outcome awaiting local save/).waitFor();
+      expect(await receiptControl.count()).toBe(0);
+      receiptPending = false;
+
+      await page.evaluate(() => {
+        const fetchBefore = window.fetch;
+        window.fetch = function (resource, options) {
+          if (resource === "/api/kernel/owner" && options?.method === "POST") {
+            window.fetch = fetchBefore;
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: () =>
+                new Promise((resolve) => {
+                  window.releaseObsoleteApprovalBody = () =>
+                    resolve({
+                      kind: "historical-receipt-shape",
+                      action: "approve",
+                    });
+                }),
+            });
+          }
+          return fetchBefore.call(window, resource, options);
+        };
+      });
+      await reviewControl.press("Enter");
+      await page
+        .getByRole("button", { name: "Confirm approval" })
+        .press("Enter");
+      await page.waitForFunction(() =>
+        Boolean(window.releaseObsoleteApprovalBody),
+      );
+      await switchVisibility("hidden");
+      await switchVisibility("visible");
+      const heldHistory = Promise.withResolvers();
+      const releaseHeldHistory = Promise.withResolvers();
+      const holdHistoryAfterConfirmation = async (route) => {
+        heldHistory.resolve();
+        await releaseHeldHistory.promise;
+        await route.fallback();
+      };
+      await page.route(
+        "**/api/kernel/owner-journal",
+        holdHistoryAfterConfirmation,
+      );
+      await journal.press("Enter");
+      try {
+        await heldHistory.promise;
+        await page.evaluate(() => window.releaseObsoleteApprovalBody());
+        expect(await journal.getAttribute("aria-disabled")).toBe("true");
+        expect(
+          await page.getByText(/Approval outcome may be unknown/).count(),
+        ).toBe(1);
+        expect(
+          await page
+            .getByText(/A historical approval receipt was returned/)
+            .count(),
+        ).toBe(0);
+      } finally {
+        releaseHeldHistory.resolve();
+        await page.unroute(
+          "**/api/kernel/owner-journal",
+          holdHistoryAfterConfirmation,
+        );
+      }
+      await receiptControl.waitFor();
+      await switchVisibility("hidden");
+      await switchVisibility("visible");
       await page.clock.fastForward(10000);
+      await page
+        .getByRole("button", { name: "Inspect approval scope" })
+        .click();
       await page.getByText(/Approval scope received/).waitFor();
       expect(await page.locator("pre").count()).toBe(2);
       let checks = 0;
+      if (!(await forgeLink.isVisible())) await forgeSummary.press("Enter");
       await forgeLink.focus();
       await page.route("**/api/kernel/session-check", (route) => {
         checks++;
@@ -1438,12 +2705,109 @@ it.skipIf(!existsSync(chrome))(
       expect(await page.evaluate(() => document.activeElement?.id)).toBe(
         "kernel-owner-heading",
       );
-      await page.clock.fastForward(10000);
+      await page
+        .getByRole("button", { name: "Retry Kernel proposal" })
+        .press("Enter");
       await page.getByText(hostile, { exact: false }).first().waitFor();
+      expect(
+        await hasFocus(
+          page.getByRole("heading", { name: "Kernel owner actions" }),
+        ),
+      ).toBe(true);
       expect(checks).toBe(2);
-      expect(proposalReads).toBe(2);
+      expect(proposalReads).toBe(4);
       expect(await forgeLink.isVisible()).toBe(false);
       await page.unroute("**/api/kernel/session-check");
+      const retryCacheRead = Promise.withResolvers();
+      const releaseRetryCacheRead = Promise.withResolvers();
+      let retryChecks = 0;
+      const failThenHold = async (route) => {
+        if (++retryChecks === 1) return route.abort("failed");
+        retryCacheRead.resolve();
+        await releaseRetryCacheRead.promise;
+        return route.continue();
+      };
+      await page.route("**/api/kernel/session-check", failThenHold);
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event("visibilitychange")),
+      );
+      const cachedRetry = page.getByRole("button", {
+        name: "Retry Kernel proposal",
+      });
+      await cachedRetry.press("Enter");
+      const movedFocus = page.getByRole("button", {
+        name: "Inspect command history",
+      });
+      try {
+        await retryCacheRead.promise;
+        expect(await cachedRetry.getAttribute("aria-disabled")).toBe("true");
+        expect(await hasFocus(cachedRetry)).toBe(true);
+        expect(await page.locator("pre").count()).toBe(0);
+        await movedFocus.focus();
+      } finally {
+        releaseRetryCacheRead.resolve();
+      }
+      await page.getByText(hostile, { exact: false }).first().waitFor();
+      expect(await hasFocus(movedFocus)).toBe(true);
+      expect(proposalReads).toBe(4);
+      await page.unroute("**/api/kernel/session-check", failThenHold);
+
+      // The first outage hides the evidence. Later passive checks must keep
+      // that same notice and control, even if the response is delayed.
+      const outage = page.getByText(/Kernel proposal unavailable/);
+      const failSessionCheck = (route) => route.abort("failed");
+      await page.route("**/api/kernel/session-check", failSessionCheck);
+      await page.clock.fastForward(10000);
+      await outage.waitFor();
+      await page.unroute("**/api/kernel/session-check", failSessionCheck);
+      await cachedRetry.focus();
+      const retryNode = await cachedRetry.elementHandle();
+      const outageNode = await outage.elementHandle();
+      for (const recover of [false, false, true]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const passiveCheck = async (route) => {
+          started.resolve();
+          await release.promise;
+          if (recover) return route.continue();
+          return route.abort("failed");
+        };
+        await page.route("**/api/kernel/session-check", passiveCheck);
+        const finished = recover
+          ? page.waitForResponse(`${origin}/api/kernel/session-check`)
+          : page.waitForEvent(
+              "requestfailed",
+              (request) =>
+                request.url() === `${origin}/api/kernel/session-check`,
+            );
+        try {
+          await page.clock.fastForward(10000);
+          await started.promise;
+          expect(
+            await retryNode.evaluate((node) => node === document.activeElement),
+          ).toBe(true);
+          expect(
+            await outageNode.evaluate(
+              (node) =>
+                node.isConnected &&
+                node.textContent.includes("Kernel proposal unavailable"),
+            ),
+          ).toBe(true);
+          expect(await page.locator("pre").count()).toBe(0);
+        } finally {
+          release.resolve();
+        }
+        await finished;
+        await page.unroute("**/api/kernel/session-check", passiveCheck);
+        if (!recover) await outage.waitFor();
+      }
+      await page.getByText(hostile, { exact: false }).first().waitFor();
+      expect(
+        await hasFocus(
+          page.getByRole("heading", { name: "Kernel owner actions" }),
+        ),
+      ).toBe(true);
+      expect(proposalReads).toBe(4);
       let releaseCheck;
       let checkStarted;
       const started = new Promise((resolve) => {
@@ -1625,8 +2989,11 @@ it.skipIf(!existsSync(chrome))(
               schema_version: 1,
               cursor: position,
               events: [],
-              resync: null,
-              resync_reason: null,
+              resync:
+                upstreamMode === "gap"
+                  ? { snapshot: fakeSnapshot, cursor: position }
+                  : null,
+              resync_reason: upstreamMode === "gap" ? "history_gap" : null,
               provenance_current: true,
             }),
           );
@@ -1671,6 +3038,16 @@ it.skipIf(!existsSync(chrome))(
       });
       await page.getByRole("button", { name: "Refresh Router" }).click();
       const routerObservation = page.getByText("Inspect Router observations");
+      const routerStatus = page
+        .getByRole("region", { name: "Router observer" })
+        .getByRole("status");
+      await routerStatus
+        .filter({
+          hasText:
+            "Earlier Router progress is unavailable; this snapshot does not reconstruct history.",
+        })
+        .waitFor();
+      expect(await routerStatus.textContent()).not.toContain("History gap:");
       await routerObservation.waitFor();
       await page
         .getByText(
@@ -1693,6 +3070,14 @@ it.skipIf(!existsSync(chrome))(
         )
         .waitFor();
       await page.getByText("m".repeat(64), { exact: false }).waitFor();
+      upstreamMode = "gap";
+      await page.getByRole("button", { name: "Refresh Router" }).press("Enter");
+      await routerStatus
+        .filter({
+          hasText: "History gap: history_gap. Snapshot resynchronized.",
+        })
+        .waitFor();
+      upstreamMode = "connected";
       await page.setViewportSize({ width: 390, height: 844 });
       const routerLink = page.getByRole("link", {
         name: /Open Router administration/,
@@ -1952,6 +3337,12 @@ it.skipIf(!existsSync(chrome))(
       );
       await page.evaluate(() => window.releaseRouterPassiveCheck());
       await page.getByText("m".repeat(64), { exact: false }).waitFor();
+      expect(
+        await page
+          .getByRole("region", { name: "Router observer" })
+          .getByRole("status")
+          .textContent(),
+      ).toBe("");
       expect
         .soft(
           await refreshControl.evaluate(
@@ -1959,12 +3350,72 @@ it.skipIf(!existsSync(chrome))(
           ),
         )
         .toBe(true);
-      await page.route("**/api/router", (route) => route.abort("failed"));
-      await page.clock.fastForward(10000);
-      await page.getByRole("button", { name: "Retry Router status" }).waitFor();
+      for (const moveFocus of [false, true]) {
+        const routerCheckStarted = Promise.withResolvers();
+        const releaseRouterCheck = Promise.withResolvers();
+        const failRouterCheck = async (route) => {
+          routerCheckStarted.resolve();
+          await releaseRouterCheck.promise;
+          await route.abort("failed");
+        };
+        await page.route("**/api/router", failRouterCheck);
+        await refreshControl.focus();
+        try {
+          await page.clock.fastForward(10000);
+          await routerCheckStarted.promise;
+          await routerObservation.focus();
+          expect(await hasFocus(routerObservation)).toBe(true);
+          if (moveFocus) await previousPages.focus();
+        } finally {
+          releaseRouterCheck.resolve();
+        }
+        await page
+          .getByRole("button", { name: "Retry Router status" })
+          .waitFor();
+        expect(
+          await hasFocus(
+            moveFocus
+              ? previousPages
+              : page.getByRole("heading", { name: "Router observer" }),
+          ),
+        ).toBe(true);
+        await page.unroute("**/api/router", failRouterCheck);
+        if (!moveFocus) {
+          await page.clock.fastForward(10000);
+          await routerObservation.waitFor();
+        }
+      }
       expect(await page.getByText("resource-a", { exact: false }).count()).toBe(
         0,
       );
+      const retryStarted = Promise.withResolvers();
+      const releaseRetry = Promise.withResolvers();
+      await page.route("**/api/router", async (route) => {
+        retryStarted.resolve();
+        await releaseRetry.promise;
+        await route.abort("failed");
+      });
+      await page
+        .getByRole("button", { name: "Retry Router status" })
+        .press("Enter");
+      try {
+        await retryStarted.promise;
+        expect(await routerStatus.textContent()).toBe(
+          "Checking Router status again.",
+        );
+        expect(
+          await hasFocus(
+            page.getByRole("button", { name: "Checking Router status" }),
+          ),
+        ).toBe(true);
+      } finally {
+        releaseRetry.resolve();
+      }
+      await routerStatus
+        .filter({
+          hasText: "Router status unavailable. Check the Console connection.",
+        })
+        .waitFor();
       await page.unroute("**/api/router");
       const recovery = page.waitForResponse(`${origin}/api/router`, {
         timeout: 2500,
@@ -1975,11 +3426,94 @@ it.skipIf(!existsSync(chrome))(
       expect(await recovered.headerValue("set-cookie")).toBeNull();
       await page.getByText("m".repeat(64), { exact: false }).waitFor();
       expect(calls).toBe(reconciledCalls);
+      await page.route("**/api/router", async (route) => {
+        const response = await route.fetch();
+        const view = await response.json();
+        expect(view.status).toBe("connected");
+        await route.fulfill({
+          json: { ...view, observation: "synthetic-new-observation" },
+        });
+      });
+      await page.clock.fastForward(10000);
+      await routerStatus
+        .filter({
+          hasText:
+            "Router observation available. The sample includes resources reported stale.",
+        })
+        .waitFor();
+      await page.clock.fastForward(10000);
+      await page.getByText("m".repeat(64), { exact: false }).waitFor();
+      expect(await routerStatus.textContent()).toBe("");
+      await page.unroute("**/api/router");
+      await page.route("**/api/router/refresh", (route) =>
+        route.fulfill({ status: 503 }),
+      );
+      for (const failCache of [false, true]) {
+        if (failCache)
+          await page.route("**/api/router", (route) => route.abort("failed"));
+        await page
+          .getByRole("button", { name: "Refresh Router" })
+          .press("Enter");
+        await routerStatus
+          .filter({ hasText: /did not queue a refresh.*retry the refresh/ })
+          .waitFor();
+        if (failCache)
+          expect(await routerStatus.textContent()).toContain(
+            "Router status unavailable",
+          );
+      }
+      await page.unroute("**/api/router");
+      await page.clock.fastForward(10000);
+      await page
+        .getByText(/Console could not confirm a new Router observation/)
+        .waitFor();
+      const busyCacheStarted = Promise.withResolvers();
+      const releaseBusyCache = Promise.withResolvers();
+      await page.route("**/api/router", async (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        busyCacheStarted.resolve();
+        await releaseBusyCache.promise;
+        await route.abort("failed");
+      });
+      await page.getByRole("button", { name: "Refresh Router" }).press("Enter");
+      try {
+        await busyCacheStarted.promise;
+        await switchVisibility("hidden");
+        await page
+          .getByRole("button", { name: "Retry Router status" })
+          .waitFor();
+      } finally {
+        releaseBusyCache.resolve();
+      }
+      await page.unroute("**/api/router");
+      await switchVisibility("visible");
+      await routerStatus
+        .filter({ hasText: /did not queue a refresh.*retry the refresh/ })
+        .waitFor();
+      const quietCache = page.waitForResponse(`${origin}/api/router`);
+      await page.clock.fastForward(10000);
+      await quietCache;
+      await page
+        .getByText(/Console could not confirm a new Router observation/)
+        .waitFor();
+      expect(await routerStatus.textContent()).toBe("");
+      await page.evaluate(() =>
+        Reflect.deleteProperty(document, "visibilityState"),
+      );
+      await page.unroute("**/api/router/refresh");
+      expect(calls).toBe(reconciledCalls);
       await page.route("**/api/router", (route) =>
         route.fulfill({ status: 401, json: { error: "expired" } }),
       );
       await page.clock.fastForward(10000);
       await page.getByRole("heading", { name: "Sign in" }).waitFor();
+      expect(
+        await hasFocus(page.getByRole("heading", { name: "Sign in" })),
+      ).toBe(true);
+      await page
+        .getByRole("status")
+        .getByText(/Your session expired or was revoked/)
+        .waitFor();
       expect(await page.getByText("resource-a", { exact: false }).count()).toBe(
         0,
       );
@@ -2209,21 +3743,29 @@ it.skipIf(!existsSync(chrome))(
         }),
       );
       const other = await page.context().newPage();
+      await other.addInitScript(() => {
+        window.peerInvalidations = 0;
+        window.BroadcastChannel = class extends BroadcastChannel {
+          set onmessage(handler) {
+            super.onmessage = (event) => {
+              handler(event);
+              if (event.data === null) window.peerInvalidations++;
+            };
+          }
+        };
+      });
       await other.goto(origin);
       await other.getByRole("heading", { name: "Your console" }).waitFor();
       await page.bringToFront();
       await page.reload();
       await page.getByText("synthetic-private-proposal").waitFor();
+      await page.getByRole("button", { name: "Log out" }).focus();
       await page.evaluate(() => {
         Object.defineProperty(document, "visibilityState", {
           configurable: true,
-          value: "visible",
+          value: "hidden",
         });
-        window.visibilityEvents = 0;
-        document.addEventListener(
-          "visibilitychange",
-          () => window.visibilityEvents++,
-        );
+        document.dispatchEvent(new Event("visibilitychange"));
       });
       await other.evaluate(() => {
         Object.defineProperty(document, "visibilityState", {
@@ -2231,13 +3773,68 @@ it.skipIf(!existsSync(chrome))(
           value: "visible",
         });
       });
+      const logoutConfirmed = Promise.withResolvers();
+      const releaseLogout = Promise.withResolvers();
+      await other.route("**/api/logout", async (route) => {
+        try {
+          const response = await route.fetch();
+          logoutConfirmed.resolve(response.ok());
+          await releaseLogout.promise;
+          await route.fulfill({ response });
+        } catch (error) {
+          logoutConfirmed.reject(error);
+        }
+      });
       await other
         .getByRole("button", { name: "Log out" })
-        .evaluate((button) => button.click());
-      await other.getByRole("heading", { name: "Sign in" }).waitFor();
+        .evaluate((button) => {
+          button.focus();
+          button.click();
+        });
+      try {
+        expect(await logoutConfirmed.promise).toBe(true);
+        const denial = other.waitForResponse(
+          (response) =>
+            response.url() === `${origin}/api/router` &&
+            response.status() === 401,
+        );
+        await other.evaluate(() =>
+          document.dispatchEvent(new Event("visibilitychange")),
+        );
+        await denial;
+        await other.getByRole("heading", { name: "Sign in" }).waitFor();
+      } finally {
+        releaseLogout.resolve();
+      }
+      await other
+        .getByRole("status")
+        .getByText("You are signed out.")
+        .waitFor();
+      expect(
+        await hasFocus(other.getByRole("heading", { name: "Sign in" })),
+      ).toBe(true);
       await page.getByRole("heading", { name: "Sign in" }).waitFor();
+      const peerMessages = await other.evaluate(() => window.peerInvalidations);
+      await page.evaluate(() => {
+        const peer = new BroadcastChannel("creatidy-console-session-v1");
+        peer.postMessage(null);
+        peer.close();
+      });
+      await other.waitForFunction(
+        (previous) => window.peerInvalidations > previous,
+        peerMessages,
+      );
+      expect(await other.getByRole("status").textContent()).toBe(
+        "You are signed out.",
+      );
       expect(await page.locator("pre").count()).toBe(0);
-      expect(await page.evaluate(() => window.visibilityEvents)).toBe(0);
+      const signInHeading = page.getByRole("heading", { name: "Sign in" });
+      expect(await hasFocus(signInHeading)).toBe(false);
+      await switchVisibility("visible");
+      expect(await hasFocus(signInHeading)).toBe(true);
+      expect(await page.getByRole("status").textContent()).toBe(
+        "Your session expired or was revoked. Sign in again.",
+      );
       await other.close();
       await page.unroute("**/api/kernel/owner");
       await page.reload();

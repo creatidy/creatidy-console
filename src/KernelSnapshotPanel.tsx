@@ -39,13 +39,29 @@ export default function KernelSnapshotPanel({
   const [previousWindows, setPreviousWindows] = useState<number[]>([]);
   const [visible, setVisible] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [checkingSnapshot, setCheckingSnapshot] = useState(false);
   const [capability, setCapability] = useState(initialStatus);
   const [message, setMessage] = useState<string | null>(null);
   const generation = useRef(0);
   const active = useRef<AbortController | null>(null);
   const hasSnapshot = useRef(false);
+  const lineage = useRef<HTMLDivElement>(null);
+  const readButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    let restoreOnReturn = false;
+    const forgetFocus = () => {
+      restoreOnReturn = false;
+    };
+    const restoreFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      const focused = document.activeElement;
+      const needsFallback =
+        lineage.current?.contains(focused) ||
+        (restoreOnReturn && focused === document.body);
+      forgetFocus();
+      if (needsFallback) readButton.current?.focus();
+    };
     const hide = () => {
       generation.current++;
       active.current?.abort();
@@ -56,6 +72,11 @@ export default function KernelSnapshotPanel({
       setPreviousWindows([]);
       setVisible(false);
       setLoading(false);
+      setCheckingSnapshot(false);
+    };
+    const discardCheckedSnapshot = () => {
+      restoreFocus();
+      hide();
     };
     let checking: AbortController | null = null;
     const check = async () => {
@@ -64,10 +85,11 @@ export default function KernelSnapshotPanel({
       const controller = new AbortController();
       active.current = checking = controller;
       const deadline = setTimeout(() => controller.abort(), 5000);
+      setCheckingSnapshot(hasSnapshot.current);
       setVisible(false);
       const unconfirmed = () => {
         if (hasSnapshot.current) setMessage(hiddenMessage);
-        hide();
+        discardCheckedSnapshot();
       };
       try {
         const response = await fetch(sessionCheckUrl, {
@@ -86,13 +108,14 @@ export default function KernelSnapshotPanel({
           } else if (unavailableStatus(session.snapshotStatus)) {
             setCapability(session.snapshotStatus);
             setMessage(null);
-            hide();
+            discardCheckedSnapshot();
           } else if (session.snapshotStatus !== "ready") {
             unconfirmed();
           } else if (
             document.visibilityState === "visible" &&
             !controller.signal.aborted
           ) {
+            if (restoreOnReturn) restoreFocus();
             setCapability("ready");
             setVisible(hasSnapshot.current);
           }
@@ -101,6 +124,7 @@ export default function KernelSnapshotPanel({
         if (current === generation.current) unconfirmed();
       } finally {
         clearTimeout(deadline);
+        if (current === generation.current) setCheckingSnapshot(false);
         if (active.current === controller) active.current = null;
         if (checking === controller) checking = null;
       }
@@ -108,6 +132,8 @@ export default function KernelSnapshotPanel({
     const visibility = () => {
       if (document.visibilityState === "visible") void check();
       else {
+        if (lineage.current?.contains(document.activeElement))
+          restoreOnReturn = true;
         if (
           hasSnapshot.current ||
           (active.current && active.current !== checking)
@@ -116,10 +142,12 @@ export default function KernelSnapshotPanel({
         hide();
       }
     };
+    document.addEventListener("focusin", forgetFocus);
     document.addEventListener("visibilitychange", visibility);
     const timer = setInterval(check, 10000);
     return () => {
       clearInterval(timer);
+      document.removeEventListener("focusin", forgetFocus);
       document.removeEventListener("visibilitychange", visibility);
       hide();
     };
@@ -146,6 +174,7 @@ export default function KernelSnapshotPanel({
     if (page === undefined) resetWindow();
     setVisible(false);
     setMessage("Reading a bounded snapshot.");
+    setCheckingSnapshot(false);
     setLoading(true);
     try {
       const response = await fetch("/api/kernel/snapshot", {
@@ -254,7 +283,9 @@ export default function KernelSnapshotPanel({
 
   return (
     <section aria-labelledby="kernel-snapshot-heading">
-      <h2 id="kernel-snapshot-heading">Kernel snapshot</h2>
+      <h2 id="kernel-snapshot-heading" tabIndex={-1}>
+        Kernel snapshot
+      </h2>
       <p>
         Forgejo candidate links are unavailable: this snapshot does not identify
         a Forgejo repository or pull request for the recorded candidate.
@@ -262,7 +293,18 @@ export default function KernelSnapshotPanel({
       <p role="status">
         {message ?? capabilityMessages[capability ?? "ready"]}
       </p>
-      <button type="button" disabled={loading} onClick={() => void refresh()}>
+      {checkingSnapshot && (
+        <p>
+          Snapshot details are temporarily hidden while Console checks the
+          session.
+        </p>
+      )}
+      <button
+        ref={readButton}
+        type="button"
+        aria-disabled={loading}
+        onClick={() => void refresh()}
+      >
         Read snapshot
       </button>
       <button
@@ -284,7 +326,11 @@ export default function KernelSnapshotPanel({
       >
         Next pages
       </button>
-      {snapshot && <KernelLineage snapshot={snapshot} visible={visible} />}
+      {snapshot && (
+        <div ref={lineage}>
+          <KernelLineage snapshot={snapshot} visible={visible} />
+        </div>
+      )}
     </section>
   );
 }

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import RouterPanel from "./RouterPanel";
 import KernelOwnerPanel from "./KernelOwnerPanel";
 import KernelSnapshotPanel from "./KernelSnapshotPanel";
@@ -12,17 +18,100 @@ type Session = {
   miInspectionOrigin?: string;
 };
 
+const signedOutNotice = "You are signed out.";
+
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState("");
+  const [sessionNotice, setSessionNotice] = useState("");
   const [pending, setPending] = useState(false);
+  const [checking, setChecking] = useState(true);
   const channel = useRef<BroadcastChannel | null>(null);
   const generation = useRef(0);
+  const invalidatedGeneration = useRef<number>(-1);
+  const skipLink = useRef<HTMLAnchorElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const main = useRef<HTMLElement>(null);
+  const focusedBeforeHide = useRef<Element | null>(null);
+  const deferredHeadingFocus = useRef(false);
+  const confirmation = useRef<HTMLInputElement>(null);
+  const screen = !session
+    ? "connection"
+    : session.authenticated
+      ? "overview"
+      : session.configured
+        ? "login"
+        : "setup";
+  const previousScreen = useRef(screen);
+  const retryRequested = useRef(false);
+  const confirmationMismatch = error === "Passwords do not match.";
 
-  function invalidate(broadcast: boolean) {
-    generation.current++;
+  useLayoutEffect(() => {
+    const before = previousScreen.current;
+    previousScreen.current = screen;
+    const moveToHeading =
+      before !== screen && (before !== "connection" || retryRequested.current);
+    deferredHeadingFocus.current =
+      moveToHeading &&
+      document.visibilityState !== "visible" &&
+      focusedBeforeHide.current?.isConnected === false;
+    // Do not interrupt initial navigation or pull focus into an inactive tab.
+    if (
+      moveToHeading &&
+      document.visibilityState === "visible" &&
+      document.activeElement !== skipLink.current
+    ) {
+      heading.current?.focus();
+    }
+    retryRequested.current = false;
+  }, [screen]);
+
+  useEffect(() => {
+    const rememberFocus = () => {
+      const focused = document.activeElement;
+      if (main.current?.contains(focused)) focusedBeforeHide.current = focused;
+    };
+    const forgetFocus = () => {
+      deferredHeadingFocus.current = false;
+      focusedBeforeHide.current = null;
+    };
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") {
+        rememberFocus();
+        return;
+      }
+      const restore = deferredHeadingFocus.current;
+      forgetFocus();
+      if (restore && document.activeElement === document.body)
+        heading.current?.focus();
+    };
+    // Capture before panels discard their transient controls on hide.
+    document.addEventListener("visibilitychange", onVisibility, true);
+    document.addEventListener("focusin", forgetFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility, true);
+      document.removeEventListener("focusin", forgetFocus);
+    };
+  }, []);
+
+  function invalidate(
+    broadcast: boolean,
+    notice = "Your session expired or was revoked. Sign in again.",
+  ) {
+    if (
+      document.visibilityState !== "visible" &&
+      main.current?.contains(document.activeElement)
+    )
+      focusedBeforeHide.current = document.activeElement;
+    invalidatedGeneration.current = ++generation.current;
     setSession({ configured: true, authenticated: false });
-    setError("Your session expired or was revoked. Sign in again.");
+    setChecking(false);
+    setError("");
+    // A duplicate denial for the cleared session must not relabel confirmed
+    // logout. Starting a new session check or login clears this notice.
+    setSessionNotice((previous) =>
+      previous === signedOutNotice ? previous : notice,
+    );
     if (broadcast) {
       try {
         channel.current?.postMessage(null);
@@ -33,9 +122,15 @@ export default function App() {
   }
 
   async function refresh() {
-    const current = generation.current;
+    const current = ++generation.current;
+    setChecking(true);
+    setError("");
+    setSessionNotice("");
     try {
-      const response = await fetch("/api/session", { cache: "no-store" });
+      const response = await fetch("/api/session", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
       if (!response.ok) throw new Error();
       const result = (await response.json()) as Session;
       if (current !== generation.current) return;
@@ -47,6 +142,8 @@ export default function App() {
       setError(
         "Console is disconnected. Check that the application server is running.",
       );
+    } finally {
+      if (current === generation.current) setChecking(false);
     }
   }
 
@@ -69,15 +166,18 @@ export default function App() {
   async function submit(event: FormEvent<HTMLFormElement>) {
     const current = generation.current;
     event.preventDefault();
+    if (pending) return;
     const form = event.currentTarget;
     const data = new FormData(form);
     const setup = !session?.configured;
     if (setup && data.get("password") !== data.get("confirmation")) {
       setError("Passwords do not match.");
+      confirmation.current?.focus();
       return;
     }
     setPending(true);
     setError("");
+    setSessionNotice("");
     try {
       const response = await fetch(setup ? "/api/bootstrap" : "/api/login", {
         method: "POST",
@@ -99,16 +199,19 @@ export default function App() {
         await refresh();
       }
     } catch {
-      setError(
-        "Could not reach Console. Check the application server and try again.",
-      );
+      if (current === generation.current)
+        setError(
+          "Could not reach Console. Check the application server and try again.",
+        );
     } finally {
       setPending(false);
     }
   }
 
   async function logout() {
-    generation.current++;
+    if (pending) return;
+    const current = ++generation.current;
+    setError("");
     setPending(true);
     try {
       const response = await fetch("/api/logout", {
@@ -116,37 +219,66 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
+      if (current !== generation.current) {
+        // A passive 401 may have already cleared this session and notified peers.
+        // Confirm only locally, unless a newer session check has superseded it.
+        if (response.ok && invalidatedGeneration.current === generation.current)
+          setSessionNotice(signedOutNotice);
+        return;
+      }
       if (response.status === 401) {
         invalidate(true);
         return;
       }
       if (!response.ok) throw new Error();
-      invalidate(true);
+      invalidate(true, signedOutNotice);
     } catch {
-      setError("Logout could not be confirmed. Check the server connection.");
+      if (current === generation.current)
+        setError("Logout could not be confirmed. Check the server connection.");
     } finally {
       setPending(false);
     }
   }
 
-  return (
-    <main>
+  const content = (
+    <main id="main-content" ref={main} tabIndex={-1}>
       <p className="eyebrow">CREATIDY / CONSOLE</p>
-      <h1>
-        {session?.authenticated
+      <h1 ref={heading} tabIndex={-1}>
+        {screen === "overview"
           ? "Your console"
-          : session?.configured
+          : screen === "login"
             ? "Sign in"
-            : "Set up your console"}
+            : screen === "setup"
+              ? "Set up your console"
+              : "Creatidy Console"}
       </h1>
-      {error && <p role="alert">{error}</p>}
+      <div id="session-error" role="alert">
+        {error}
+      </div>
+      <div role="status">
+        {sessionNotice ||
+          (!session && checking
+            ? "Checking the local application session."
+            : pending
+              ? session?.authenticated
+                ? "Signing out."
+                : "Submitting owner details."
+              : "")}
+      </div>
       {!session ? (
-        <div>
-          <p>Checking the local application session.</p>
-          <button type="button" onClick={() => void refresh()}>
-            Try again
-          </button>
-        </div>
+        <button
+          type="button"
+          disabled={checking && !retryRequested.current}
+          aria-disabled={checking}
+          onClick={() => {
+            if (!checking) {
+              retryRequested.current = true;
+              void refresh();
+            }
+          }}
+        >
+          Try again
+        </button>
       ) : session.authenticated ? (
         <div className="operator-overview">
           <h2>Operator overview</h2>
@@ -157,10 +289,12 @@ export default function App() {
           </p>
           <nav aria-label="Operator views">
             <a href="#router-heading">Resources</a>
-            <a href="#kernel-snapshot-heading">Work and decisions</a>
-            <a href="#mi-snapshot-heading">Offline evidence</a>
             {!pending && (
-              <a href="#kernel-owner-heading">Proposal and command history</a>
+              <>
+                <a href="#kernel-snapshot-heading">Work and decisions</a>
+                <a href="#mi-snapshot-heading">Offline evidence</a>
+                <a href="#kernel-owner-heading">Proposal and command history</a>
+              </>
             )}
           </nav>
           <p>
@@ -187,7 +321,7 @@ export default function App() {
           )}
           <button
             type="button"
-            disabled={pending}
+            aria-disabled={pending}
             onClick={() => void logout()}
           >
             Log out
@@ -195,11 +329,7 @@ export default function App() {
         </div>
       ) : (
         <form onSubmit={(event) => void submit(event)}>
-          {session.configured && (
-            <p>
-              Sign in to continue. A session may have expired or been revoked.
-            </p>
-          )}
+          {session.configured && <p>Sign in to continue.</p>}
           {!session.configured && (
             <>
               <p>
@@ -221,6 +351,9 @@ export default function App() {
             minLength={session.configured ? undefined : 12}
             maxLength={1024}
             required
+            onChange={() => {
+              if (confirmationMismatch) setError("");
+            }}
           />
           {!session.configured && (
             <>
@@ -233,14 +366,22 @@ export default function App() {
                 id="confirmation"
                 name="confirmation"
                 type="password"
+                ref={confirmation}
+                aria-invalid={confirmationMismatch || undefined}
+                aria-describedby={
+                  confirmationMismatch ? "session-error" : undefined
+                }
                 autoComplete="new-password"
                 minLength={12}
                 maxLength={1024}
                 required
+                onChange={() => {
+                  if (confirmationMismatch) setError("");
+                }}
               />
             </>
           )}
-          <button type="submit" disabled={pending}>
+          <button type="submit" aria-disabled={pending}>
             {pending
               ? "Please wait"
               : session.configured
@@ -250,5 +391,13 @@ export default function App() {
         </form>
       )}
     </main>
+  );
+  return (
+    <>
+      <a ref={skipLink} className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+      {content}
+    </>
   );
 }
