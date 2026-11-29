@@ -86,6 +86,10 @@ export default function KernelSnapshotPanel({
       active.current = checking = controller;
       const deadline = setTimeout(() => controller.abort(), 5000);
       setCheckingSnapshot(hasSnapshot.current);
+      const attention = document.activeElement?.closest(
+        "[data-kernel-attention]",
+      );
+      attention?.querySelector("summary")?.focus();
       setVisible(false);
       const unconfirmed = () => {
         if (hasSnapshot.current) setMessage(hiddenMessage);

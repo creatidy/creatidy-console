@@ -993,7 +993,15 @@ it.skipIf(!existsSync(chrome))(
                 },
                 pendingDecision,
                 ...(isSecondTab
-                  ? [{ ...pendingDecision, status: "changes_requested" }]
+                  ? [
+                      { ...pendingDecision, status: "changes_requested" },
+                      {
+                        ...pendingDecision,
+                        source: "served-command",
+                        commandId: "bound-command",
+                        decisionId: "bound-decision",
+                      },
+                    ]
                   : []),
                 {
                   source: "product-review-operation",
@@ -1103,6 +1111,32 @@ it.skipIf(!existsSync(chrome))(
       expect(await pendingDetails.innerText()).toContain(
         "Review outcome unknown",
       );
+      const pendingLink = pendingDetails.getByRole("link", {
+        name: '"exact-decision"',
+        exact: true,
+      });
+      const attentionCheckStarted = Promise.withResolvers();
+      const releaseAttentionCheck = Promise.withResolvers();
+      await page.route(
+        sessionCheckPath,
+        async (route) => {
+          attentionCheckStarted.resolve();
+          await releaseAttentionCheck.promise;
+          await route.fallback();
+        },
+        { times: 1 },
+      );
+      await pendingLink.focus();
+      await page.clock.fastForward(10000);
+      try {
+        await attentionCheckStarted.promise;
+        await pendingLink.waitFor({ state: "detached" });
+        expect(await hasFocus(pendingSummary)).toBe(true);
+      } finally {
+        releaseAttentionCheck.resolve();
+      }
+      await pendingLink.waitFor();
+      expect(await hasFocus(pendingSummary)).toBe(true);
       expect(snapshotReads).toBe(1);
       await pendingSummary.press("Enter");
       const mixed = await attention.innerText();
@@ -1504,6 +1538,15 @@ it.skipIf(!existsSync(chrome))(
         expect(await secondLinks.last().locator("..").innerText()).toContain(
           "Changes requested",
         );
+        await secondSummary
+          .locator("..")
+          .getByRole("link", { name: '"bound-decision"' })
+          .press("Enter");
+        expect(
+          await secondTabRead.evaluate(
+            () => document.activeElement.textContent,
+          ),
+        ).toContain('"bound-command"');
       } finally {
         await secondTabRead.close();
       }

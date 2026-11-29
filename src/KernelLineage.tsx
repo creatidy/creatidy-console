@@ -227,7 +227,7 @@ export default function KernelLineage({
     else if (row.applicability === "historical") historical++;
     else if (row.applicability === "pending") {
       // A served command key alone does not bind an exact subject.
-      if (row.source !== "served-command" && row.attempt && row.decisionId) {
+      if (row.attempt && row.decisionId) {
         const key = JSON.stringify([
           row.source,
           row.attempt,
@@ -288,47 +288,53 @@ export default function KernelLineage({
               "Kernel work-authority cutoff is unknown. "}
             This is not a complete action list or a grant to act.
           </p>
-          {pending.length > 0 && (
-            <details>
-              <summary>Review pending decisions in this sample</summary>
-              <ul>
-                {pending.map(({ record, target }) => (
-                  <li key={target}>
-                    <strong>
-                      {record.status === "owner_decision_needed"
-                        ? "Owner decision needed"
-                        : record.status === "review_unknown"
-                          ? "Review outcome unknown"
-                          : record.status === "changes_requested"
-                            ? "Changes requested"
-                            : "Other pending condition"}
-                    </strong>
-                    {". Decision "}
-                    <a
-                      href={`#${target}`}
-                      onClick={(event) => {
-                        const destination = document.getElementById(target);
-                        if (!destination) return;
-                        event.preventDefault();
-                        const disclosure = destination.closest("details");
-                        if (disclosure) disclosure.open = true;
-                        destination.focus();
-                      }}
-                    >
-                      <Reference value={record.decisionId} />
-                    </a>
-                    {"; attempt "}
-                    <Reference value={record.attempt} />
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          <p>
-            Showing up to eight pages starting at producer page{" "}
-            {snapshot.startPage}.
-          </p>
         </>
+      )}
+      {(!visible || pending.length > 0) && (
+        <details data-kernel-attention>
+          <summary>Review pending decisions in this sample</summary>
+          {visible ? (
+            <ul>
+              {pending.map(({ record, target }) => (
+                <li key={target}>
+                  <strong>
+                    {record.status === "owner_decision_needed"
+                      ? "Owner decision needed"
+                      : record.status === "review_unknown"
+                        ? "Review outcome unknown"
+                        : record.status === "changes_requested"
+                          ? "Changes requested"
+                          : "Other pending condition"}
+                  </strong>
+                  {". Decision "}
+                  <a
+                    href={`#${target}`}
+                    onClick={(event) => {
+                      const destination = document.getElementById(target);
+                      if (!destination) return;
+                      event.preventDefault();
+                      const disclosure = destination.closest("details");
+                      if (disclosure) disclosure.open = true;
+                      destination.focus();
+                    }}
+                  >
+                    <Reference value={record.decisionId} />
+                  </a>
+                  {"; attempt "}
+                  <Reference value={record.attempt} />
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>Checking the Console session before showing decisions.</p>
+          )}
+        </details>
+      )}
+      {visible && (
+        <p>
+          Showing up to eight pages starting at producer page{" "}
+          {snapshot.startPage}.
+        </p>
       )}
       <details>
         <summary>Inspect Kernel lineage and recorded evidence</summary>
