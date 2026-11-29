@@ -1,11 +1,13 @@
 // Standalone acceptance check for two locally prepared source-archive installs.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -275,6 +277,21 @@ function assertPrivateCopy(from, to) {
     );
   }
 }
+function archiveDigest(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+function restoreArchive(path, directory, expectedDigest) {
+  assert.equal(
+    archiveDigest(path),
+    expectedDigest,
+    "Backup integrity mismatch",
+  );
+  assert(!existsSync(directory));
+  mkdirSync(directory, { mode: 0o700 });
+  execFileSync("tar", ["-xf", path, "-C", directory], { env, timeout: 10000 });
+  execFileSync("tar", ["-df", path, "-C", directory], { env, timeout: 10000 });
+  assertPrivateCopy(backup, directory);
+}
 async function login() {
   const { cookie } = await request("/api/login", 200, {
     method: "POST",
@@ -388,6 +405,13 @@ try {
   for (const path of ["console.sqlite", "clock-guard", "router.json"])
     assert.equal(statSync(join(state, path)).mode & 0o777, 0o600);
   copyState(state, backup);
+  const backupArchive = join(home, "state.tar");
+  execFileSync("tar", ["-cf", backupArchive, "-C", backup, "."], {
+    env,
+    timeout: 10000,
+  });
+  chmodSync(backupArchive, 0o600);
+  const recordedDigest = archiveDigest(backupArchive);
 
   copyState(backup, incompatible);
   schema(incompatible, true);
@@ -501,7 +525,24 @@ try {
   const rejectedRouter = readFileSync(join(rejectedState, "router.json"));
   assert.ok(!rejectedDb.equals(readFileSync(join(backup, "console.sqlite"))));
 
-  copyState(backup, recovery);
+  const damagedArchive = join(home, "damaged.tar");
+  execFileSync("cp", ["-a", "--", backupArchive, damagedArchive], {
+    env,
+    timeout: 10000,
+  });
+  execFileSync("tar", ["--delete", "-f", damagedArchive, "./router.json"], {
+    env,
+    timeout: 10000,
+  });
+  assert.throws(
+    () => restoreArchive(damagedArchive, recovery, recordedDigest),
+    /Backup integrity mismatch/,
+  );
+  assert(
+    !existsSync(recovery),
+    "Incomplete backup reached the recovery destination",
+  );
+  restoreArchive(backupArchive, recovery, recordedDigest);
   cli(oldApp, recovery, ["server/bootstrap.ts", "revoke-sessions"]);
   await start(oldApp, recovery);
   assert.equal((await request("/", 200)).text, index(oldApp));

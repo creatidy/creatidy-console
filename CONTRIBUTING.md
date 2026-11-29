@@ -171,16 +171,20 @@ No Foundry runtime or automation is needed.
      test "$SOURCE" != / && test -d "$SOURCE" &&
      test -f "$SOURCE/console.sqlite" && test -s "$SOURCE/clock-guard" &&
      node -e 'const db = new (require("node:sqlite").DatabaseSync)(process.argv[1], { readOnly: true }); process.exitCode = db.prepare("SELECT 1 FROM owner WHERE id = 1").get() ? 0 : 1; db.close();' "$SOURCE/console.sqlite" &&
-     BACKUP=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/console.XXXXXXXX") &&
-     cp -a -- "$SOURCE/." "$BACKUP/" &&
-     diff -qr --no-dereference -- "$SOURCE" "$BACKUP"
+     BACKUP_DIR=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/console.XXXXXXXX") &&
+     BACKUP="$BACKUP_DIR/state.tar" &&
+     tar -cf "$BACKUP" -C "$SOURCE" . &&
+     tar -df "$BACKUP" -C "$SOURCE" &&
+     BACKUP_DIGEST=$(sha256sum < "$BACKUP") && BACKUP_DIGEST=${BACKUP_DIGEST%% *}
    ```
 
    Stop if any step fails. The read-only initialization check prints no owner
-   data. Verify owner-only directory and file permissions on the backup, not
-   just contents. Keep `console.sqlite`, `clock-guard`, Router configuration and
-   any other companion files together. Do not use a backup taken during initial
-   owner setup. Backups include credentials, hashes and signing material; never
+   data. Verify owner-only permissions on the state tree, backup directory and
+   archive. Record the absolute archive path and `BACKUP_DIGEST` privately with
+   the prior build and startup settings, separately from the archive. Do not
+   regenerate that digest at restore. The archive holds the entire state tree,
+   including `console.sqlite`, `clock-guard`, and Router configuration if
+   present. Backups include credentials, hashes and signing material; never
    upload them or attach them to diagnostics. Retain only as long as required
    for recovery and remove obsolete copies using the host's private-data policy.
 
@@ -196,22 +200,24 @@ No Foundry runtime or automation is needed.
 4. To roll back, stop the new build. Preserve its state privately for diagnosis;
    do not overwrite it. Keep `CONSOLE_STATE_DIR` pointing to the rejected state
    for this verification. Set `OLD_APP` to the retained absolute app path and
-   `BACKUP` to the verified, initialized backup from step 2. In the same shell,
-   create and verify a new recovery copy; retain the exact path returned by
-   `mktemp` rather than retyping it:
+   `BACKUP` and `BACKUP_DIGEST` from the original private record. In the same
+   shell, create and verify a new recovery copy; retain the exact path returned
+   by `mktemp` rather than retyping it:
 
    ```sh
    umask 077
    REJECTED=$(realpath -e -- "${CONSOLE_STATE_DIR:?set the rejected state path}") &&
-     BACKUP=$(realpath -e -- "${BACKUP:?set the verified backup path}") &&
-     test "$BACKUP" != "$REJECTED" &&
+     BACKUP=$(realpath -e -- "${BACKUP:?set the verified archive path}") &&
+     test -f "$BACKUP" &&
+     ACTUAL_DIGEST=$(sha256sum < "$BACKUP") &&
+     test "${ACTUAL_DIGEST%% *}" = "${BACKUP_DIGEST:?set the original recorded digest}" &&
      RECOVERY_STATE_DIR=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/recovery.XXXXXXXX") &&
      RECOVERY_STATE_DIR=$(realpath -e -- "$RECOVERY_STATE_DIR") &&
      test "$RECOVERY_STATE_DIR" != "$REJECTED" &&
-     test "$RECOVERY_STATE_DIR" != "$BACKUP" &&
-     cp -a -- "$BACKUP/." "$RECOVERY_STATE_DIR/" &&
+     tar -xf "$BACKUP" -C "$RECOVERY_STATE_DIR" &&
      test -s "$RECOVERY_STATE_DIR/console.sqlite" &&
-     diff -qr --no-dereference -- "$BACKUP" "$RECOVERY_STATE_DIR"
+     test -s "$RECOVERY_STATE_DIR/clock-guard" &&
+     tar -df "$BACKUP" -C "$RECOVERY_STATE_DIR"
    ```
 
    Stop if any step fails or permissions are not owner-only. This verifies the
