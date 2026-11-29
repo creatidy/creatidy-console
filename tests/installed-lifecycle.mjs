@@ -431,25 +431,39 @@ try {
     oldVersion,
     "This revision pair should not migrate state",
   );
-  cli(newApp, state, ["server/router-cli.ts", "clear"]);
-  await start(newApp, state);
-  assert.equal((await readRouter(newCookie)).status, "unconfigured");
-  await stop("SIGKILL"); // Interrupted new process; retain its newer state, don't reuse it for rollback.
-  assert(!existsSync(join(state, "router.json")));
+  // Attempt a second cutover from the same pre-update state, independent of
+  // the successful update. Failure to observe Router means it is not accepted.
+  const rejectedState = join(home, "rejected-cutover");
+  copyState(backup, rejectedState);
+  await start(newApp, rejectedState);
+  const rejectedCookie = await login();
+  assert.equal((await readRouter(rejectedCookie)).status, "configured");
+  assert.equal(calls.length, 5);
+  mode = "denied";
+  const failedObservation = await refresh(rejectedCookie);
+  assert.equal(failedObservation.status, "denied");
+  assert.equal(failedObservation.facts, null);
+  assert.deepEqual(calls.slice(5), [snapshotPath]);
+  await stop();
+  const rejectedDb = readFileSync(join(rejectedState, "console.sqlite"));
+  assert.ok(!rejectedDb.equals(readFileSync(join(backup, "console.sqlite"))));
 
   copyState(backup, recovery);
   cli(oldApp, recovery, ["server/bootstrap.ts", "revoke-sessions"]);
   await start(oldApp, recovery);
   assert.equal((await request("/", 200)).text, index(oldApp));
-  for (const cookie of [oldCookie, newCookie])
+  for (const cookie of [oldCookie, newCookie, rejectedCookie])
     await request("/api/router", 401, { cookie });
   const recoveredCookie = await login();
   assert.equal((await readRouter(recoveredCookie)).status, "configured");
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   mode = "ok";
   assert.equal((await refresh(recoveredCookie)).status, "connected");
   assert.equal(calls.at(-1), snapshotPath);
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 7);
+  assert.ok(
+    readFileSync(join(rejectedState, "console.sqlite")).equals(rejectedDb),
+  );
   console.log(
     `Installed Router-only lifecycle passed: ${process.platform}/${process.arch} ${process.version}; Chrome ${chromeVersion}; SQLite schema ${oldVersion}.`,
   );

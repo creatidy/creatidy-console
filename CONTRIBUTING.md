@@ -174,17 +174,37 @@ No Foundry runtime or automation is needed.
    explicit refresh; they have no persisted cache to migrate.
 4. To roll back, stop the new build. Preserve its state privately for diagnosis;
    do not overwrite it. Copy the verified backup into a new owner-only recovery
-   directory as in step 2. Set `CONSOLE_STATE_DIR` to that directory and, from
-   the compatible old build with the server still stopped, run
-   `node server/bootstrap.ts revoke-sessions`. This rotates signing authority so
-   restored browser sessions cannot resume. Check restored Router settings:
-   clear a connection that should no longer exist, or reconfigure it with a
-   currently authorized observer credential before using it. Local removal does
-   not revoke the producer credential; revoke a lost or compromised key in
-   Router itself. Start the prior build in the same loopback topology, **without
-   a Kernel owner descriptor**, and sign in again. See the command journal
-   continuity limit below. A restore discards Console writes made after the
-   backup and does not undo any producer effects.
+   directory as in step 2. Record the absolute `OLD_APP` and
+   `RECOVERY_STATE_DIR` paths and exact `ORIGINAL_ORIGIN` as the **active
+   startup settings**. Keep this private record for subsequent starts; the
+   rejected state is for diagnosis only, not a default to fall back to. With the
+   server stopped, select the recovery copy and revoke its sessions:
+
+   ```sh
+   (cd "${OLD_APP:?set the prior app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the recovery state directory}" \
+     node server/bootstrap.ts revoke-sessions)
+   ```
+
+   Do not start recovery unless revocation succeeds. Check restored Router
+   settings: clear a connection that should no longer exist, or reconfigure it
+   with a currently authorized observer credential before using it. Local
+   removal does not revoke the producer credential; revoke a lost or compromised
+   key in Router itself. For the first start and every later start after
+   rollback, set the three recorded values in a clean shell (also after a
+   reboot), then use them explicitly, **without a Kernel owner descriptor**:
+
+   ```sh
+   (cd "${OLD_APP:?set the active app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the active state directory}" \
+     CONSOLE_BIND_HOST=127.0.0.1 \
+     CONSOLE_ORIGIN="${ORIGINAL_ORIGIN:?set the original Console origin}" \
+     make start)
+   ```
+
+   Do not reuse the initial installation export block after rollback. Sign in
+   again. See the command journal continuity limit below. A restore discards
+   Console writes made after the backup and does not undo any producer effects.
 
 Removing an obsolete app directory or discarding an in-memory view does not
 delete Console state, cancel a task or alter producer state. Keep app files,
