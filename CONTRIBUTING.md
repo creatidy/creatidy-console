@@ -110,32 +110,46 @@ are in the current directory and `REVISION` is the verified full commit:
 ```sh
 umask 077
 APP="$HOME/.local/opt/creatidy-console/$REVISION"
-export CONSOLE_STATE_DIR="$HOME/.local/share/creatidy-console"
-export CONSOLE_BIND_HOST=127.0.0.1
-export CONSOLE_ORIGIN=http://localhost:4173
 sha256sum --check console-source.tar.sha256 &&
   mkdir -p -- "${APP%/*}" && mkdir -- "$APP" &&
   tar -xf console-source.tar -C "$APP" &&
   (cd "$APP" && npm_config_registry=https://registry.npmjs.org make install && make build)
 ```
 
-Stop on any failure. Do not start an incompletely prepared directory. Do not
-inherit a custom static directory, Kernel launch settings, Node preloads or
-custom native-library paths. From the prepared directory run `make bootstrap`
-only for first owner setup, then `make start`. Open the exact Console origin on
-the same machine, complete owner setup and sign in. On subsequent starts use
-`make start` only. Stop the foreground server before switching installations.
-Use the existing Router CLI described below; no Kernel addon, descriptor, MI
-service or MI file is required. Router credentials come from Router's scoped
-observer administration, never from Console setup. In a shared browser profile,
-use different hostnames for Console and Router administration, even if the
-optional administration link is disabled. For example, use `localhost` for
-Console and `127.0.0.1` for Router administration when Router supports that
-address. Different ports do not isolate cookies. Keep both listeners on loopback
-and use each application's configured origin. Loopback HTTP requires a trusted
-host and is not confidential from untrusted local users or processes. No
-proxies, LAN exposure, remote clients or publication are covered; do not use
-`make preview` to run the installed app.
+Stop on any failure. Do not start an incompletely prepared directory. Record the
+absolute app path, absolute state path, bind address and exact browser origin
+together as the **active installation settings**. For a new install this is the
+prepared `APP`, state at `$HOME/.local/share/creatidy-console`, bind at
+`127.0.0.1` and origin `http://localhost:4173`.
+
+For initial setup, every restart (including after reboot), update and rollback,
+set `APP` to the recorded app path in a clean shell and export the recorded
+`CONSOLE_STATE_DIR`, `CONSOLE_BIND_HOST` and `CONSOLE_ORIGIN`. Do not inherit a
+custom static directory, Kernel launch settings, Node preloads or custom
+native-library paths. Run `make bootstrap` from the active app directory only
+for first owner setup, with those same variables set. For every start use:
+
+```sh
+(cd "${APP:?set the active app path}" &&
+  CONSOLE_STATE_DIR="${CONSOLE_STATE_DIR:?export the active state path}" \
+  CONSOLE_BIND_HOST="${CONSOLE_BIND_HOST:?export the active loopback bind}" \
+  CONSOLE_ORIGIN="${CONSOLE_ORIGIN:?export the exact active origin}" \
+  make start)
+```
+
+Open the exact recorded origin on the same machine, complete owner setup on the
+first run and sign in. Stop the foreground server before switching builds. Use
+the existing Router CLI described below; no Kernel addon, descriptor, MI service
+or MI file is required. Router credentials come from Router's scoped observer
+administration, never from Console setup. In a shared browser profile, use
+different hostnames for Console and Router administration, even if the optional
+administration link is disabled. For example, use `localhost` for Console and
+`127.0.0.1` for Router administration when Router supports that address.
+Different ports do not isolate cookies. Keep both listeners on loopback and use
+each application's configured origin. Loopback HTTP requires a trusted host and
+is not confidential from untrusted local users or processes. No proxies, LAN
+exposure, remote clients or publication are covered; do not use `make preview`
+to run the installed app.
 
 ### Update and Rollback
 
@@ -165,20 +179,21 @@ No Foundry runtime or automation is needed.
    upload them or attach them to diagnostics. Retain only as long as required
    for recovery and remove obsolete copies using the host's private-data policy.
 
-3. Start the new build against the same state, using only one writer. Verify the
+3. Use the guarded startup command above with `APP` set to the new build, and
+   the same state path, bind address and origin. Use only one writer. Verify the
    build serves the expected UI, the original owner can sign in, and the
    existing Router configuration works on explicit refresh. A startup failure
    can occur after a write; never assume it left state unchanged. Unsupported
    state versions fail closed: do not edit schema markers or start with an empty
    state as a repair. Router projections are process-local and rebuild on
-   explicit refresh; they have no persisted cache to migrate.
+   explicit refresh; they have no persisted cache to migrate. Record the new app
+   path as active only after verification succeeds.
 4. To roll back, stop the new build. Preserve its state privately for diagnosis;
    do not overwrite it. Copy the verified backup into a new owner-only recovery
-   directory as in step 2. Record the absolute `OLD_APP` and
-   `RECOVERY_STATE_DIR` paths and exact `ORIGINAL_ORIGIN` as the **active
-   startup settings**. Keep this private record for subsequent starts; the
-   rejected state is for diagnosis only, not a default to fall back to. With the
-   server stopped, select the recovery copy and revoke its sessions:
+   directory as in step 2. The rejected state is for diagnosis only, not a
+   default to fall back to. Set `OLD_APP` to the retained absolute app path and
+   `RECOVERY_STATE_DIR` to the absolute recovery path. With the server stopped,
+   select the recovery copy and revoke its sessions:
 
    ```sh
    (cd "${OLD_APP:?set the prior app directory}" &&
@@ -187,24 +202,34 @@ No Foundry runtime or automation is needed.
    ```
 
    Do not start recovery unless revocation succeeds. Check restored Router
-   settings: clear a connection that should no longer exist, or reconfigure it
-   with a currently authorized observer credential before using it. Local
-   removal does not revoke the producer credential; revoke a lost or compromised
-   key in Router itself. For the first start and every later start after
-   rollback, set the three recorded values in a clean shell (also after a
-   reboot), then use them explicitly, **without a Kernel owner descriptor**:
+   settings while the server is still stopped. If a connection should no longer
+   exist, clear it in the recovery copy:
 
    ```sh
-   (cd "${OLD_APP:?set the active app directory}" &&
-     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the active state directory}" \
-     CONSOLE_BIND_HOST=127.0.0.1 \
-     CONSOLE_ORIGIN="${ORIGINAL_ORIGIN:?set the original Console origin}" \
-     make start)
+   (cd "${OLD_APP:?set the prior app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the recovery state directory}" \
+     node server/router-cli.ts clear)
    ```
 
-   Do not reuse the initial installation export block after rollback. Sign in
-   again. See the command journal continuity limit below. A restore discards
-   Console writes made after the backup and does not undo any producer effects.
+   If reconfiguring the connection, instead use the authorized observer origin
+   and an absolute path to the private observer key file, supplying the key on
+   stdin:
+
+   ```sh
+   (cd "${OLD_APP:?set the prior app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the recovery state directory}" \
+     node server/router-cli.ts set "${ROUTER_OBSERVER_ORIGIN:?set the observer origin}" \
+     < "${OBSERVER_KEY_FILE:?set the private key file path}")
+   ```
+
+   Local removal does not revoke the producer credential; revoke a lost or
+   compromised key in Router itself. Record the prior app path and recovery
+   state directory as active, with the original bind and exact origin. For the
+   first recovery start and every later start, use the guarded startup command
+   above with those recorded values from a clean shell, **without a Kernel owner
+   descriptor**. Sign in again. See the command journal continuity limit below.
+   A restore discards Console writes made after the backup and does not undo any
+   producer effects.
 
 Removing an obsolete app directory or discarding an in-memory view does not
 delete Console state, cancel a task or alter producer state. Keep app files,

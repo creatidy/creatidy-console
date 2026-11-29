@@ -431,6 +431,15 @@ try {
     oldVersion,
     "This revision pair should not migrate state",
   );
+  // Start again from the recorded tuple in a new process with no inherited
+  // Console settings; the browser origin and Router settings must survive.
+  mode = "ok";
+  await start(newApp, state);
+  assert.equal(new URL(origin).hostname, "localhost");
+  assert.equal((await request("/", 200)).text, index(newApp));
+  assert.equal((await readRouter(newCookie)).status, "configured");
+  assert.equal(calls.length, 5);
+  await stop();
   // Attempt a second cutover from the same pre-update state, independent of
   // the successful update. Failure to observe Router means it is not accepted.
   const rejectedState = join(home, "rejected-cutover");
@@ -446,6 +455,7 @@ try {
   assert.deepEqual(calls.slice(5), [snapshotPath]);
   await stop();
   const rejectedDb = readFileSync(join(rejectedState, "console.sqlite"));
+  const rejectedRouter = readFileSync(join(rejectedState, "router.json"));
   assert.ok(!rejectedDb.equals(readFileSync(join(backup, "console.sqlite"))));
 
   copyState(backup, recovery);
@@ -461,9 +471,26 @@ try {
   assert.equal((await refresh(recoveredCookie)).status, "connected");
   assert.equal(calls.at(-1), snapshotPath);
   assert.equal(calls.length, 7);
+  await stop();
+
+  // Exercise the documented stopped-server recovery commands for this copy.
+  cli(oldApp, recovery, ["server/router-cli.ts", "clear"]);
+  assert(!existsSync(join(recovery, "router.json")));
+  cli(oldApp, recovery, ["server/router-cli.ts", "set", routerOrigin], {
+    input: `${credential}\n`,
+  });
+  assert(existsSync(join(recovery, "router.json")));
+  assert.ok(
+    readFileSync(join(rejectedState, "router.json")).equals(rejectedRouter),
+  );
   assert.ok(
     readFileSync(join(rejectedState, "console.sqlite")).equals(rejectedDb),
   );
+  await start(oldApp, recovery);
+  assert.equal((await readRouter(recoveredCookie)).status, "configured");
+  assert.equal(calls.length, 7);
+  assert.equal((await refresh(recoveredCookie)).status, "connected");
+  assert.deepEqual(calls.slice(7), [snapshotPath]);
   console.log(
     `Installed Router-only lifecycle passed: ${process.platform}/${process.arch} ${process.version}; Chrome ${chromeVersion}; SQLite schema ${oldVersion}.`,
   );
