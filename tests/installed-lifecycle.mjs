@@ -276,11 +276,60 @@ function schema(directory, writable = false) {
   }
 }
 
+async function setupInBrowser(page, directory, checkSingleUse = false) {
+  const path = join(directory, "bootstrap-token");
+  const token = readFileSync(path, "utf8").trim();
+  page.setDefaultTimeout(5000);
+  await page.goto(origin);
+  if (checkSingleUse) {
+    await request("/api/bootstrap", 400, {
+      method: "POST",
+      body: { token: "invalid-setup-authority", password },
+    });
+  }
+  await page.getByLabel("Setup authority").fill(token);
+  await page.getByLabel("Owner password", { exact: true }).fill(password);
+  await page.getByLabel("Confirm owner password").fill(password);
+  await page.getByRole("button", { name: "Create owner" }).click();
+  await page.getByRole("heading", { name: "Sign in" }).waitFor();
+  if (checkSingleUse) {
+    assert(!existsSync(path));
+    await request("/api/bootstrap", 400, {
+      method: "POST",
+      body: { token, password },
+    });
+  }
+  await page.getByLabel("Owner password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Your console" }).waitFor();
+  return (await page.context().cookies(origin))
+    .map(({ name, value }) => `${name}=${value}`)
+    .join("; ");
+}
+
 try {
   const routerOrigin = await listen(upstream);
   const port = createServer();
   origin = (await listen(port)).replace(loopback, "localhost");
   await new Promise((resolve) => port.close(resolve));
+  browser = await chromium.launch({
+    executablePath: chrome,
+    chromiumSandbox: true,
+    env,
+    timeout: 10000,
+  });
+  const freshState = join(home, "fresh-candidate");
+  assert(!existsSync(freshState));
+  cli(newApp, freshState, ["server/bootstrap.ts", "issue"]);
+  await start(newApp, freshState);
+  assert.equal((await request("/", 200)).text, index(newApp));
+  const freshPage = await browser.newPage();
+  const freshCookie = await setupInBrowser(freshPage, freshState, true);
+  assert.equal((await readRouter(freshCookie)).status, "unconfigured");
+  assert.equal(calls.length, 0);
+  await freshPage.close();
+  await stop();
+
   cli(oldApp, state, ["server/bootstrap.ts", "issue"]);
   await start(oldApp, state);
   assert.equal((await request("/", 200)).text, index(oldApp));
@@ -291,28 +340,8 @@ try {
     headers: { origin: "http://wrong.invalid" },
     body: { password },
   });
-  browser = await chromium.launch({
-    executablePath: chrome,
-    chromiumSandbox: true,
-    env,
-    timeout: 10000,
-  });
   const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
-  await page.goto(origin);
-  await page
-    .getByLabel("Setup authority")
-    .fill(readFileSync(join(state, "bootstrap-token"), "utf8").trim());
-  await page.getByLabel("Owner password", { exact: true }).fill(password);
-  await page.getByLabel("Confirm owner password").fill(password);
-  await page.getByRole("button", { name: "Create owner" }).click();
-  await page.getByRole("heading", { name: "Sign in" }).waitFor();
-  await page.getByLabel("Owner password").fill(password);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("heading", { name: "Your console" }).waitFor();
-  const oldCookie = (await page.context().cookies(origin))
-    .map(({ name, value }) => `${name}=${value}`)
-    .join("; ");
+  const oldCookie = await setupInBrowser(page, state);
   assert.equal((await readRouter(oldCookie)).status, "unconfigured");
   cli(
     oldApp,

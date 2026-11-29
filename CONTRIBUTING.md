@@ -189,11 +189,30 @@ No Foundry runtime or automation is needed.
    explicit refresh; they have no persisted cache to migrate. Record the new app
    path as active only after verification succeeds.
 4. To roll back, stop the new build. Preserve its state privately for diagnosis;
-   do not overwrite it. Copy the verified backup into a new owner-only recovery
-   directory as in step 2. The rejected state is for diagnosis only, not a
-   default to fall back to. Set `OLD_APP` to the retained absolute app path and
-   `RECOVERY_STATE_DIR` to the absolute recovery path. With the server stopped,
-   select the recovery copy and revoke its sessions:
+   do not overwrite it. Keep `CONSOLE_STATE_DIR` pointing to the rejected state
+   for this verification. Set `OLD_APP` to the retained absolute app path and
+   `BACKUP` to the verified, initialized backup from step 2. In the same shell,
+   create and verify a new recovery copy; retain the exact path returned by
+   `mktemp` rather than retyping it:
+
+   ```sh
+   umask 077
+   REJECTED=$(realpath -e -- "${CONSOLE_STATE_DIR:?set the rejected state path}") &&
+     BACKUP=$(realpath -e -- "${BACKUP:?set the verified backup path}") &&
+     test "$BACKUP" != "$REJECTED" &&
+     RECOVERY_STATE_DIR=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/recovery.XXXXXXXX") &&
+     RECOVERY_STATE_DIR=$(realpath -e -- "$RECOVERY_STATE_DIR") &&
+     test "$RECOVERY_STATE_DIR" != "$REJECTED" &&
+     test "$RECOVERY_STATE_DIR" != "$BACKUP" &&
+     cp -a -- "$BACKUP/." "$RECOVERY_STATE_DIR/" &&
+     test -s "$RECOVERY_STATE_DIR/console.sqlite" &&
+     diff -qr --no-dereference -- "$BACKUP" "$RECOVERY_STATE_DIR"
+   ```
+
+   Stop if any step fails or permissions are not owner-only. This verifies the
+   new destination against the full backup of the initialized installation,
+   before running a Console command that can open or create state. In this same
+   shell, with the server still stopped, revoke sessions in the verified copy:
 
    ```sh
    (cd "${OLD_APP:?set the prior app directory}" &&
@@ -222,14 +241,15 @@ No Foundry runtime or automation is needed.
      < "${OBSERVER_KEY_FILE:?set the private key file path}")
    ```
 
-   Local removal does not revoke the producer credential; revoke a lost or
-   compromised key in Router itself. Record the prior app path and recovery
-   state directory as active, with the original bind and exact origin. For the
-   first recovery start and every later start, use the guarded startup command
-   above with those recorded values from a clean shell, **without a Kernel owner
-   descriptor**. Sign in again. See the command journal continuity limit below.
-   A restore discards Console writes made after the backup and does not undo any
-   producer effects.
+   Stop if the selected Router configuration command fails. Local removal does
+   not revoke the producer credential; revoke a lost or compromised key in
+   Router itself. Record the prior app path and recovery state directory as
+   active, with the original bind and exact origin. For the first recovery start
+   and every later start, use the guarded startup command above with those
+   recorded values from a clean shell, **without a Kernel owner descriptor**.
+   Sign in again. See the command journal continuity limit below. A restore
+   discards Console writes made after the backup and does not undo any producer
+   effects.
 
 Removing an obsolete app directory or discarding an in-memory view does not
 delete Console state, cancel a task or alter producer state. Keep app files,
