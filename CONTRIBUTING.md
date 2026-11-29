@@ -167,14 +167,19 @@ No Foundry runtime or automation is needed.
 
    ```sh
    umask 077
-   BACKUP=$(mktemp -d "$PRIVATE_BACKUP_PARENT/console.XXXXXXXX") &&
-     cp -a -- "$CONSOLE_STATE_DIR/." "$BACKUP/" &&
-     diff -qr --no-dereference -- "$CONSOLE_STATE_DIR" "$BACKUP"
+   SOURCE=$(realpath -e -- "${CONSOLE_STATE_DIR:?set the active state path}") &&
+     test "$SOURCE" != / && test -d "$SOURCE" &&
+     test -f "$SOURCE/console.sqlite" && test -s "$SOURCE/clock-guard" &&
+     node -e 'const db = new (require("node:sqlite").DatabaseSync)(process.argv[1], { readOnly: true }); process.exitCode = db.prepare("SELECT 1 FROM owner WHERE id = 1").get() ? 0 : 1; db.close();' "$SOURCE/console.sqlite" &&
+     BACKUP=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/console.XXXXXXXX") &&
+     cp -a -- "$SOURCE/." "$BACKUP/" &&
+     diff -qr --no-dereference -- "$SOURCE" "$BACKUP"
    ```
 
-   Verify owner-only directory and file permissions on the backup, not just
-   contents. Keep `console.sqlite`, `clock-guard`, Router configuration and any
-   other companion files together. Do not use a backup taken during initial
+   Stop if any step fails. The read-only initialization check prints no owner
+   data. Verify owner-only directory and file permissions on the backup, not
+   just contents. Keep `console.sqlite`, `clock-guard`, Router configuration and
+   any other companion files together. Do not use a backup taken during initial
    owner setup. Backups include credentials, hashes and signing material; never
    upload them or attach them to diagnostics. Retain only as long as required
    for recovery and remove obsolete copies using the host's private-data policy.

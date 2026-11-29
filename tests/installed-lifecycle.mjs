@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -253,7 +254,26 @@ const refresh = async (cookie) =>
 function copyState(from, to) {
   assert(!existsSync(to));
   execFileSync("cp", ["-a", "--", from, to], { env, timeout: 10000 });
-  assert.equal(statSync(to).mode & 0o777, 0o700);
+  assertPrivateCopy(from, to);
+}
+function assertPrivateCopy(from, to) {
+  const source = lstatSync(from);
+  const copy = lstatSync(to);
+  assert.equal(copy.uid, process.getuid());
+  assert.equal(copy.mode & 0o077, 0);
+  assert.equal(copy.mode, source.mode);
+  if (source.isDirectory()) {
+    const entries = readdirSync(from).sort();
+    assert.deepEqual(readdirSync(to).sort(), entries);
+    for (const entry of entries)
+      assertPrivateCopy(join(from, entry), join(to, entry));
+  } else {
+    assert(source.isFile() && copy.isFile(), "Expected a regular state file");
+    assert.ok(
+      readFileSync(from).equals(readFileSync(to)),
+      "State copy differs",
+    );
+  }
 }
 async function login() {
   const { cookie } = await request("/api/login", 200, {
@@ -368,12 +388,6 @@ try {
   for (const path of ["console.sqlite", "clock-guard", "router.json"])
     assert.equal(statSync(join(state, path)).mode & 0o777, 0o600);
   copyState(state, backup);
-  assert.deepEqual(readdirSync(backup).sort(), readdirSync(state).sort());
-  for (const path of readdirSync(backup))
-    assert.ok(
-      readFileSync(join(backup, path)).equals(readFileSync(join(state, path))),
-      `Backup mismatch: ${path}`,
-    );
 
   copyState(backup, incompatible);
   schema(incompatible, true);
