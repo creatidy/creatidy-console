@@ -1140,7 +1140,7 @@ it.skipIf(!existsSync(chrome))(
         "Review outcome unknown",
       );
       const pendingLink = pendingDetails.getByRole("link", {
-        name: '"rejection:Attempt A"',
+        name: 'Owner decision needed. Decision "rejection:Attempt A"; attempt "Attempt A"',
         exact: true,
       });
       for (const moveFocus of [false, true]) {
@@ -1183,7 +1183,7 @@ it.skipIf(!existsSync(chrome))(
       await page.getByText(/Kernel progress has a recorded gap/).waitFor();
       await pendingSummary.press("Enter");
       const exactLink = pendingDetails.getByRole("link", {
-        name: '"rejection:Attempt A"',
+        name: 'Owner decision needed. Decision "rejection:Attempt A"; attempt "Attempt A"',
         exact: true,
       });
       await exactLink.press("Enter");
@@ -1609,26 +1609,36 @@ it.skipIf(!existsSync(chrome))(
           snapshotStatus = "ready";
           await secondRead.click();
           await secondSummary.press("Enter");
-          const secondLinks = secondSummary.locator("..").getByRole("link", {
-            name: '"rejection:Attempt A"',
-            exact: true,
-          });
+          const links = secondSummary.locator("..");
           expect(
             await secondSummary
               .locator("..")
-              .getByRole("link", { name: '"unmatched-decision"' })
+              .getByRole("link", {
+                name: /Review outcome unknown.*"unmatched-decision"/,
+              })
               .count(),
           ).toBe(1);
-          expect(await secondLinks.count()).toBe(2);
-          expect(await secondLinks.first().locator("..").innerText()).toContain(
-            "Owner decision needed",
-          );
-          expect(await secondLinks.last().locator("..").innerText()).toContain(
-            "Changes requested",
-          );
+          for (const [label, status] of [
+            ["Owner decision needed", "owner_decision_needed"],
+            ["Changes requested", "changes_requested"],
+          ]) {
+            await links
+              .getByRole("link", {
+                name: `${label}. Decision "rejection:Attempt A"; attempt "Attempt A"`,
+                exact: true,
+              })
+              .press("Enter");
+            expect(
+              await secondTabRead.evaluate(
+                () => document.activeElement.textContent,
+              ),
+            ).toContain(`${status} (applicability: pending)`);
+          }
           await secondSummary
             .locator("..")
-            .getByRole("link", { name: '"bound-decision"' })
+            .getByRole("link", {
+              name: /Owner decision needed.*"bound-decision"/,
+            })
             .press("Enter");
           expect(
             await secondTabRead.evaluate(
@@ -1636,6 +1646,23 @@ it.skipIf(!existsSync(chrome))(
             ),
           ).toContain('"bound-command"');
           expect(secondSnapshotReads).toBe(1);
+          await secondTabRead.reload();
+          await secondRead.waitFor();
+          expect(await secondSummary.count()).toBe(0);
+          expect(
+            await secondTabRead
+              .getByText('"bound-decision"', { exact: true })
+              .count(),
+          ).toBe(0);
+          expect(secondSnapshotReads).toBe(1);
+          await secondRead.press("Enter");
+          await secondSummary.press("Enter");
+          await links
+            .getByRole("link", {
+              name: /Owner decision needed.*"bound-decision"/,
+            })
+            .waitFor();
+          expect(secondSnapshotReads).toBe(2);
           expect(snapshotReads).toBe(readsBeforeClosure);
         } finally {
           await secondTabRead.close();

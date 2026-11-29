@@ -209,13 +209,13 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
 }
 
 // Decision-required statuses of the Kernel local owner snapshot contract.
-const decisionRequired = new Set([
-  "owner_decision_needed",
-  "comment",
-  "invalid",
-  "rejected",
-  "review_unknown",
-  "changes_requested",
+const decisionLabels = new Map([
+  ["owner_decision_needed", "Owner decision needed"],
+  ["comment", "Review comment"],
+  ["invalid", "Invalid review"],
+  ["rejected", "Review rejected"],
+  ["review_unknown", "Review outcome unknown"],
+  ["changes_requested", "Changes requested"],
 ]);
 
 export default function KernelLineage({
@@ -231,7 +231,8 @@ export default function KernelLineage({
   let historical = 0,
     unknown = 0,
     unreadable = 0;
-  const pending: { record: KernelDecision; target: string }[] = [];
+  const pending: { record: KernelDecision; target: string; label: string }[] =
+    [];
   const exactPending = new Set<string>();
   const reviewRejections = new Map<string, Set<string>>();
   for (const row of snapshot.decisions) {
@@ -249,6 +250,7 @@ export default function KernelLineage({
   }
   let readableIndex = -1;
   for (const row of snapshot.decisions) {
+    const label = row?.status ? decisionLabels.get(row.status) : undefined;
     if (row !== null) readableIndex++;
     if (row === null) unreadable++;
     else if (row.applicability === "unknown") unknown++;
@@ -258,7 +260,7 @@ export default function KernelLineage({
       row.attempt &&
       row.decisionId &&
       row.status &&
-      decisionRequired.has(row.status)
+      label
     ) {
       const isReport = row.source === "served-command";
       const rejection =
@@ -288,6 +290,7 @@ export default function KernelLineage({
       pending.push({
         record: row,
         target: `kernel-decision-${readableIndex}`,
+        label,
       });
       if (row.status === "owner_decision_needed") ownerDecisions++;
       else if (row.status === "review_unknown") uncertainReviews++;
@@ -346,18 +349,8 @@ export default function KernelLineage({
           <summary>Review pending decisions in this sample</summary>
           {visible ? (
             <ul>
-              {pending.map(({ record, target }) => (
+              {pending.map(({ record, target, label }) => (
                 <li key={target}>
-                  <strong>
-                    {record.status === "owner_decision_needed"
-                      ? "Owner decision needed"
-                      : record.status === "review_unknown"
-                        ? "Review outcome unknown"
-                        : record.status === "changes_requested"
-                          ? "Changes requested"
-                          : "Other pending condition"}
-                  </strong>
-                  {". Decision "}
                   <a
                     id={`attention-${target}`}
                     data-kernel-decision={`attention-${target}`}
@@ -371,10 +364,12 @@ export default function KernelLineage({
                       destination.focus();
                     }}
                   >
+                    <strong>{label}</strong>
+                    {". Decision "}
                     <Reference value={record.decisionId} />
+                    {"; attempt "}
+                    <Reference value={record.attempt} />
                   </a>
-                  {"; attempt "}
-                  <Reference value={record.attempt} />
                 </li>
               ))}
             </ul>
