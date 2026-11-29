@@ -76,6 +76,139 @@ dependencies; it is not a packaged installation or producer-integration receipt.
 | `make bootstrap` | Issue short-lived local first-owner authority                        |
 | `make start`     | Serve the built UI and authenticated API from one origin             |
 
+## Local Installation Outside a Checkout
+
+Use a pinned Console **source archive** with `package-lock.json`, `.npmrc`,
+`LICENSE` and `NOTICE`. This is a build-on-install procedure: the archive ships
+no Node runtime, `node_modules`, native binaries, credentials, or built browser
+bundle. Use the public npm registry and the locked `npm ci` under `make install`
+with lifecycle scripts disabled. It checks tarballs against the lockfile
+integrity values. The platform Argon2 binary is obtained directly from npm, not
+redistributed by Console. Leave dependency notices in place; `make build` puts
+the project license, NOTICE and bundled browser dependency licenses in `dist`.
+Do not redistribute the assembled tree, native dependencies or Node as a release
+on the strength of this procedure. The tested baseline is Linux x86-64 (WSL2),
+Node 24.19.0, npm 11.17.0 and Chrome 158.0.8127.36 on the same trusted host.
+This does not establish other platforms, browsers, or native Kernel support.
+
+On a trusted source machine, choose a full, verified canonical commit and export
+it from a trusted checkout. The example assumes an unused archive filename;
+retain the exact commit and archive checksum in the installation record.
+
+```sh
+git archive --format=tar --output=console-source.tar "$REVISION"
+sha256sum console-source.tar > console-source.tar.sha256
+```
+
+On the target, verify the digest against the trusted export record before
+extraction. A digest identifies bytes; it does not independently authenticate an
+unknown publisher. Use a clean trusted shell and the pinned toolchain. Create an
+empty owner-controlled directory for the revision, outside any checkout, and
+keep the state directory separate. These commands assume the two archive files
+are in the current directory and `REVISION` is the verified full commit:
+
+```sh
+umask 077
+APP="$HOME/.local/opt/creatidy-console/$REVISION"
+export CONSOLE_STATE_DIR="$HOME/.local/share/creatidy-console"
+export CONSOLE_BIND_HOST=127.0.0.1
+export CONSOLE_ORIGIN=http://127.0.0.1:4173
+sha256sum --check console-source.tar.sha256 &&
+  mkdir -p -- "${APP%/*}" && mkdir -- "$APP" &&
+  tar -xf console-source.tar -C "$APP" &&
+  (cd "$APP" && npm_config_registry=https://registry.npmjs.org make install && make build)
+```
+
+Stop on any failure. Do not start an incompletely prepared directory. Do not
+inherit a custom static directory, Kernel launch settings, Node preloads or
+custom native-library paths. From the prepared directory run `make bootstrap`
+only for first owner setup, then `make start`. Open the exact Console origin on
+the same machine, complete owner setup and sign in. On subsequent starts use
+`make start` only. Stop the foreground server before switching installations.
+Use the existing Router CLI described below; no Kernel addon, descriptor, MI
+service or MI file is required. Router credentials come from Router's scoped
+observer administration, never from Console setup. The default origin is for
+Console alone; see the separate hostname rule below if configuring the optional
+Router administration link. Loopback HTTP requires a trusted host and is not
+confidential from untrusted local users or processes. No proxies, LAN exposure,
+remote clients or publication are covered; do not use `make preview` to run the
+installed app.
+
+### Update and Rollback
+
+Use the stopped-writer, complete-backup and compatible-restore approach from
+[Foundry's upgrade notes](https://forgejo.creatidy.com/Creatidy/foundry/src/commit/7edcd82361ddd5778cbc8a6c5ab271eedd6513bd/README.md#upgrade-backup-and-recovery).
+No Foundry runtime or automation is needed.
+
+1. Prepare the new verified revision in a **different** directory. Retain the
+   installed prior build, its exact inputs and the working origin and state
+   settings. A changed browser origin is not an update compatibility test.
+2. Stop Console and verify no writer, including the local setup or Router CLI,
+   is using the state. Back up the **entire** initialized `CONSOLE_STATE_DIR` to
+   a new owner-only directory on trusted storage. For example, with an
+   operator-selected private backup parent outside the app and state trees:
+
+   ```sh
+   umask 077
+   BACKUP=$(mktemp -d "$PRIVATE_BACKUP_PARENT/console.XXXXXXXX") &&
+     cp -a -- "$CONSOLE_STATE_DIR/." "$BACKUP/" &&
+     diff -qr --no-dereference -- "$CONSOLE_STATE_DIR" "$BACKUP"
+   ```
+
+   Verify owner-only directory and file permissions on the backup, not just
+   contents. Keep `console.sqlite`, `clock-guard`, Router configuration and any
+   other companion files together. Do not use a backup taken during initial
+   owner setup. Backups include credentials, hashes and signing material; never
+   upload them or attach them to diagnostics. Retain only as long as required
+   for recovery and remove obsolete copies using the host's private-data policy.
+
+3. Start the new build against the same state, using only one writer. Verify the
+   build serves the expected UI, the original owner can sign in, and the
+   existing Router configuration works on explicit refresh. A startup failure
+   can occur after a write; never assume it left state unchanged. Unsupported
+   state versions fail closed: do not edit schema markers or start with an empty
+   state as a repair. Router projections are process-local and rebuild on
+   explicit refresh; they have no persisted cache to migrate.
+4. To roll back, stop the new build. Preserve its state privately for diagnosis;
+   do not overwrite it. Copy the verified backup into a new owner-only recovery
+   directory as in step 2. Set `CONSOLE_STATE_DIR` to that directory and, from
+   the compatible old build with the server still stopped, run
+   `node server/bootstrap.ts revoke-sessions`. This rotates signing authority so
+   restored browser sessions cannot resume. Check restored Router settings:
+   clear a connection that should no longer exist, or reconfigure it with a
+   currently authorized observer credential before using it. Local removal does
+   not revoke the producer credential; revoke a lost or compromised key in
+   Router itself. Start the prior build in the same loopback topology, **without
+   a Kernel owner descriptor**, and sign in again. See the command journal
+   continuity limit below. A restore discards Console writes made after the
+   backup and does not undo any producer effects.
+
+Removing an obsolete app directory or discarding an in-memory view does not
+delete Console state, cancel a task or alter producer state. Keep app files,
+private state and backups separate; don't remove state to uninstall app files.
+There is no automatic migration rollback, export/upload or release implied by
+this procedure. Use [security guidance](SECURITY.md) for non-sensitive
+reporting; do not disclose secrets or private metadata in a public issue.
+
+### Installation Verification
+
+With two separately built, trusted archive installs and locked development
+dependencies available in a trusted checkout, run from the checkout:
+
+```sh
+node tests/installed-lifecycle.mjs "$OLD_APP" "$NEW_APP"
+```
+
+Use absolute paths. The older build used for #11 is
+`a21915b8d97e78baf843d05be214039fe1e25867`; the newer build must have different
+browser assets. Both use state schema 3 for the verified compatible pair, so no
+schema migration is needed for that pair. The test uses isolated synthetic state
+and the documented Router observer v1 snapshot/replay contract at
+`8fc4f91ff1aa4c52f4738d436fc2ac12d0b8acb1`. It does not talk to a real producer,
+modify either installation, or prove another revision pair. The usual
+`make check` is checkout validation, not installation evidence. See the #11
+delivery record for the exact candidate and results.
+
 ### Experimental Supervised Owner Channel
 
 The optional Linux-only descriptor check does not establish installed producer

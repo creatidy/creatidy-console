@@ -35,6 +35,14 @@ Console presents producer-owned facts and delivers authorized commands to their
 owners. It is not a scheduler, harness, inference gateway, model catalog, shared
 database or replacement for Router administration or Forgejo.
 
+## Local Installation
+
+The [local installation procedure](CONTRIBUTING.md) uses a pinned source
+archive, the existing Make targets and the authenticated server. Keep private
+state outside the installed application tree so updates can be staged alongside
+the previous version. A Router-only setup does not need Kernel or MI. This is a
+trusted-host loopback procedure, not remote hosting or a signed release.
+
 ## Development
 
 Use the declared Node/npm versions, then `make install`, `make build`,

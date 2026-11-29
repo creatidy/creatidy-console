@@ -1,0 +1,416 @@
+// Standalone acceptance check for two locally prepared source-archive installs.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { createServer, get } from "node:http";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { chromium } from "playwright-core";
+
+const args = process.argv.slice(2);
+assert(
+  args.length === 2 && args.every(isAbsolute),
+  "Pass absolute old and new app paths",
+);
+const [oldApp, newApp] = args.map((path) => realpathSync(path));
+assert.notEqual(oldApp, newApp);
+for (const app of [oldApp, newApp]) {
+  assert(
+    !existsSync(join(app, ".git")),
+    "Use unpacked archives, not checkouts",
+  );
+  assert(!existsSync(join(app, ".cache/native/owner-receiver.node")));
+  for (const path of [
+    "LICENSE",
+    "NOTICE",
+    "dist/third-party-notices/packages.json",
+    "node_modules/@node-rs/argon2",
+  ])
+    assert(existsSync(join(app, path)), `Prepare installed ${path}`);
+}
+const index = (app) => readFileSync(join(app, "dist/index.html"), "utf8");
+assert.notEqual(index(oldApp), index(newApp), "Use distinct browser builds");
+
+const loopback = "127.0.0.1";
+const chrome = "/usr/bin/google-chrome";
+const home = mkdtempSync(join(tmpdir(), "console-installed-"));
+const state = join(home, "state");
+const backup = join(home, "backup");
+const recovery = join(home, "recovery");
+const incompatible = join(home, "incompatible");
+const credential = randomBytes(24).toString("base64url");
+const password = randomBytes(24).toString("base64url");
+const env = {
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  HOME: home,
+  TMPDIR: home,
+  XDG_CONFIG_HOME: join(home, "config"),
+  XDG_CACHE_HOME: join(home, "cache"),
+  CONSOLE_BIND_HOST: loopback,
+};
+let origin, processExit, child, browser, exposed;
+let mode = "ok";
+const calls = [];
+const snapshotPath = "GET /observer/v1/snapshot";
+const replayPath = "POST /observer/v1/replay";
+const version = () => (mode === "unsupported" ? 2 : 1);
+const upstream = createServer((req, reply) => {
+  const call = `${req.method} ${req.url}`;
+  calls.push(call);
+  req.resume();
+  if (![snapshotPath, replayPath].includes(call))
+    return reply.writeHead(404).end();
+  if (mode === "denied" || req.headers.authorization !== `Bearer ${credential}`)
+    return reply.writeHead(401).end();
+  if (mode === "redirect")
+    return reply
+      .writeHead(302, { location: "/not-an-observer-operation" })
+      .end();
+  const cursor = {
+    schema_version: 1,
+    epoch: "a".repeat(32),
+    sequence: 1,
+    provenance: "b".repeat(64),
+  };
+  const data =
+    call === snapshotPath
+      ? {
+          snapshot: {
+            schema_version: 1,
+            mode: "execution_gateway",
+            resources: [],
+            sources: [],
+            discoveries: [],
+          },
+        }
+      : {
+          events: [],
+          resync: null,
+          resync_reason: null,
+          provenance_current: true,
+        };
+  reply.writeHead(200, { "content-type": "application/json" });
+  reply.end(JSON.stringify({ schema_version: version(), cursor, ...data }));
+});
+
+async function listen(server) {
+  const listening = once(server, "listening");
+  server.listen(0, loopback);
+  await listening;
+  return `http://${loopback}:${server.address().port}`;
+}
+
+function cli(app, directory, args, { input, fail } = {}) {
+  const result = spawnSync(process.execPath, args, {
+    cwd: app,
+    env: { ...env, CONSOLE_STATE_DIR: directory },
+    input,
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  if (result.error) throw result.error;
+  assert.ok(
+    !`${result.stdout}${result.stderr}`.includes(credential),
+    "CLI exposed observer key",
+  );
+  if (fail) {
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, fail);
+  } else assert.equal(result.status, 0, result.stderr);
+}
+
+async function start(app, directory, fail) {
+  exposed = false;
+  child = spawn(process.execPath, ["server/main.ts"], {
+    cwd: app,
+    env: { ...env, CONSOLE_STATE_DIR: directory, CONSOLE_ORIGIN: origin },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  processExit = once(child, "close");
+  let log = "";
+  const collect = (chunk) => {
+    log += chunk;
+    if (log.includes(credential) || log.includes(password)) {
+      exposed = true;
+      child.kill("SIGKILL");
+    }
+  };
+  child.stderr.on("data", collect);
+  const running = new Promise((resolve) =>
+    child.stdout.on("data", (chunk) => {
+      collect(chunk);
+      if (log.includes(`Creatidy Console listening at ${origin}`)) resolve();
+    }),
+  );
+  const closed = processExit.then(([code]) => {
+    assert.ok(
+      !log.includes(credential) && !log.includes(password),
+      "Server exposed a fixture secret",
+    );
+    if (!fail) throw new Error("Console exited before readiness");
+    assert.equal(code, 1);
+    assert.match(log, fail);
+  });
+  const timer = AbortSignal.timeout(10000);
+  const timedOut = new Promise((_, reject) =>
+    timer.addEventListener("abort", () => reject(timer.reason), { once: true }),
+  );
+  await Promise.race([running, closed, timedOut]);
+  if (fail) assert.notEqual(child.exitCode, null, "Expected startup to fail");
+}
+
+async function stop(signal = "SIGTERM") {
+  if (child && child.exitCode === null && child.signalCode === null) {
+    child.kill(signal);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+    try {
+      await processExit;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  child = undefined;
+  assert.ok(!exposed, "Server exposed a fixture secret");
+}
+
+async function request(
+  path,
+  status,
+  { cookie, body, method, headers = {} } = {},
+) {
+  const response = await fetch(`${origin}${path}`, {
+    method,
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+    headers: {
+      ...(cookie && { cookie }),
+      ...(method === "POST" && { origin }),
+      ...(body && { "content-type": "application/json" }),
+      ...headers,
+    },
+    ...(body && { body: JSON.stringify(body) }),
+  });
+  const text = await response.text();
+  assert.equal(response.status, status, path);
+  if (path.startsWith("/api/"))
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.ok(
+    !text.includes(credential) && !text.includes(password),
+    "Console exposed a fixture secret",
+  );
+  return { text, cookie: response.headers.get("set-cookie") };
+}
+
+const readRouter = async (cookie) =>
+  JSON.parse((await request("/api/router", 200, { cookie })).text);
+const refresh = async (cookie) =>
+  JSON.parse(
+    (await request("/api/router/refresh", 200, { cookie, method: "POST" }))
+      .text,
+  );
+function copyState(from, to) {
+  assert(!existsSync(to));
+  execFileSync("cp", ["-a", "--", from, to], { env, timeout: 10000 });
+  assert.equal(statSync(to).mode & 0o777, 0o700);
+}
+async function login() {
+  const { cookie } = await request("/api/login", 200, {
+    method: "POST",
+    body: { password },
+  });
+  assert.match(cookie ?? "", /; HttpOnly(?:;|$)/i);
+  assert.match(cookie, /; SameSite=Strict(?:;|$)/i);
+  return cookie.split(";", 1)[0];
+}
+function schema(directory, writable = false) {
+  const db = new DatabaseSync(join(directory, "console.sqlite"), {
+    readOnly: !writable,
+  });
+  try {
+    if (writable) db.exec("PRAGMA user_version = 999"); // Disposable negative fixture only.
+    return db.prepare("PRAGMA user_version").get().user_version;
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  const routerOrigin = await listen(upstream);
+  const port = createServer();
+  origin = await listen(port);
+  await new Promise((resolve) => port.close(resolve));
+  cli(oldApp, state, ["server/bootstrap.ts", "issue"]);
+  await start(oldApp, state);
+  assert.equal((await request("/", 200)).text, index(oldApp));
+  await new Promise((resolve, reject) => {
+    get(
+      `${origin}/api/session`,
+      { headers: { host: "wrong.invalid" }, signal: AbortSignal.timeout(5000) },
+      (reply) => {
+        reply.resume();
+        if (reply.statusCode === 403) resolve();
+        else
+          reject(
+            new Error(`Unexpected Host accepted with HTTP ${reply.statusCode}`),
+          );
+      },
+    ).once("error", reject);
+  });
+  await request("/api/router", 401);
+  await request("/api/login", 403, {
+    method: "POST",
+    headers: { origin: "http://wrong.invalid" },
+    body: { password },
+  });
+  browser = await chromium.launch({
+    executablePath: chrome,
+    chromiumSandbox: true,
+    env,
+    timeout: 10000,
+  });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(origin);
+  await page
+    .getByLabel("Setup authority")
+    .fill(readFileSync(join(state, "bootstrap-token"), "utf8").trim());
+  await page.getByLabel("Owner password", { exact: true }).fill(password);
+  await page.getByLabel("Confirm owner password").fill(password);
+  await page.getByRole("button", { name: "Create owner" }).click();
+  await page.getByRole("heading", { name: "Sign in" }).waitFor();
+  await page.getByLabel("Owner password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Your console" }).waitFor();
+  const oldCookie = (await page.context().cookies(origin))
+    .map(({ name, value }) => `${name}=${value}`)
+    .join("; ");
+  assert.equal((await readRouter(oldCookie)).status, "unconfigured");
+  cli(
+    oldApp,
+    state,
+    ["server/router-cli.ts", "set", "http://wrong.invalid:1234"],
+    { input: credential, fail: /loopback/i },
+  );
+  cli(oldApp, state, ["server/router-cli.ts", "set", routerOrigin], {
+    input: `${credential}\n`,
+  });
+  assert.equal((await readRouter(oldCookie)).status, "configured");
+  assert.equal(calls.length, 0);
+  assert.equal((await refresh(oldCookie)).status, "connected");
+  assert.deepEqual(calls, [snapshotPath]);
+  assert.deepEqual(
+    await page.evaluate(() => [localStorage.length, sessionStorage.length]),
+    [0, 0],
+  );
+  const chromeVersion = browser.version();
+  await stop();
+
+  const oldVersion = schema(state);
+  assert.equal(statSync(state).mode & 0o777, 0o700);
+  for (const path of ["console.sqlite", "clock-guard", "router.json"])
+    assert.equal(statSync(join(state, path)).mode & 0o777, 0o600);
+  copyState(state, backup);
+  assert.deepEqual(readdirSync(backup).sort(), readdirSync(state).sort());
+  for (const path of readdirSync(backup))
+    assert.ok(
+      readFileSync(join(backup, path)).equals(readFileSync(join(state, path))),
+      `Backup mismatch: ${path}`,
+    );
+
+  copyState(backup, incompatible);
+  schema(incompatible, true);
+  const incompatibleDb = readFileSync(join(incompatible, "console.sqlite"));
+  await start(newApp, incompatible, /Unsupported state version/);
+  assert.ok(
+    readFileSync(join(incompatible, "console.sqlite")).equals(incompatibleDb),
+  );
+  await stop();
+
+  await start(newApp, state);
+  assert.equal((await request("/", 200)).text, index(newApp));
+  assert.equal(
+    JSON.parse((await request("/api/session", 200, { cookie: oldCookie })).text)
+      .kernelSnapshotStatus,
+    "unavailable",
+  );
+  const newCookie = await login();
+  assert.equal((await readRouter(newCookie)).status, "configured");
+  await page.reload();
+  await page.getByRole("heading", { name: "Your console" }).waitFor();
+  await page
+    .getByText(
+      "Configured, but not yet observed. Refresh to request a snapshot.",
+    )
+    .waitFor();
+  assert.equal(calls.length, 1);
+  await page.getByRole("button", { name: "Refresh Router" }).click();
+  await page.getByText("Inspect Router observations").waitFor();
+  assert.equal((await readRouter(newCookie)).status, "connected");
+  await browser.close();
+  browser = undefined;
+  for (const negative of ["unsupported", "denied", "redirect"]) {
+    mode = negative;
+    const result = await refresh(newCookie);
+    assert.equal(
+      result.status,
+      negative === "redirect" ? "unsupported" : negative,
+    );
+    assert.equal(result.facts, null);
+  }
+  assert.deepEqual(calls, [
+    snapshotPath,
+    snapshotPath,
+    replayPath,
+    snapshotPath,
+    snapshotPath,
+  ]);
+  await stop();
+  assert.equal(
+    schema(state),
+    oldVersion,
+    "This revision pair should not migrate state",
+  );
+  cli(newApp, state, ["server/router-cli.ts", "clear"]);
+  await start(newApp, state);
+  assert.equal((await readRouter(newCookie)).status, "unconfigured");
+  await stop("SIGKILL"); // Interrupted new process; retain its newer state, don't reuse it for rollback.
+  assert(!existsSync(join(state, "router.json")));
+
+  copyState(backup, recovery);
+  cli(oldApp, recovery, ["server/bootstrap.ts", "revoke-sessions"]);
+  await start(oldApp, recovery);
+  assert.equal((await request("/", 200)).text, index(oldApp));
+  for (const cookie of [oldCookie, newCookie])
+    await request("/api/router", 401, { cookie });
+  const recoveredCookie = await login();
+  assert.equal((await readRouter(recoveredCookie)).status, "configured");
+  assert.equal(calls.length, 5);
+  mode = "ok";
+  assert.equal((await refresh(recoveredCookie)).status, "connected");
+  assert.equal(calls.at(-1), snapshotPath);
+  assert.equal(calls.length, 6);
+  console.log(
+    `Installed Router-only lifecycle passed: ${process.platform}/${process.arch} ${process.version}; Chrome ${chromeVersion}; SQLite schema ${oldVersion}.`,
+  );
+} finally {
+  try {
+    await Promise.all([
+      stop(),
+      browser?.close(),
+      new Promise((resolve) => upstream.close(resolve)),
+    ]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
