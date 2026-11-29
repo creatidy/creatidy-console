@@ -24,9 +24,19 @@ function Reference({ value }: { value: string | null | undefined }) {
   return <code className="kernel-reference">{exact}</code>;
 }
 
-function Decision({ record }: { record: KernelDecision }) {
+function Decision({
+  record,
+  target,
+}: {
+  record: KernelDecision;
+  target?: string | undefined;
+}) {
   return (
-    <li>
+    <li
+      id={target}
+      data-kernel-decision={target}
+      tabIndex={target ? -1 : undefined}
+    >
       <strong>{fact(record.status)}</strong> (applicability:{" "}
       {record.applicability}); source: <code>{record.source}</code>; attempt:{" "}
       <Reference value={record.attempt} />.
@@ -70,9 +80,13 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
   const units = snapshot.workUnits.filter((row) => row !== null);
   const attempts = snapshot.attempts.filter((row) => row !== null);
   const decisions = snapshot.decisions.filter((row) => row !== null);
+  const decisionTargets = new Map(
+    decisions.map((row, index) => [row, `kernel-decision-${index}`]),
+  );
   const correlations = snapshot.correlations.filter((row) => row !== null);
   const unitIds = new Set(units.map(([id]) => id));
   const attemptIds = new Set(attempts.map(([id]) => id));
+  const anchoredAttempts = new Set<string>();
   const otherAttempts = attempts.filter(([, unit]) => !unitIds.has(unit));
   const otherDecisions = decisions.filter(
     ({ attempt }) => !attemptIds.has(attempt),
@@ -87,6 +101,8 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
   ) {
     const references = correlations.filter((row) => row.attempt === id);
     const outcomes = decisions.filter((row) => row.attempt === id);
+    const anchorOutcomes = id != null && !anchoredAttempts.has(id);
+    if (id != null) anchoredAttempts.add(id);
     return (
       <li key={index}>
         Attempt <Reference value={id} />: {status}; work unit:{" "}
@@ -106,7 +122,13 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
         {outcomes.length ? (
           <ul>
             {outcomes.map((record, index) => (
-              <Decision key={index} record={record} />
+              <Decision
+                key={index}
+                record={record}
+                target={
+                  anchorOutcomes ? decisionTargets.get(record) : undefined
+                }
+              />
             ))}
           </ul>
         ) : (
@@ -162,7 +184,11 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
               <Correlation key={`reference-${index}`} record={record} />
             ))}
             {otherDecisions.map((record, index) => (
-              <Decision key={`decision-${index}`} record={record} />
+              <Decision
+                key={`decision-${index}`}
+                record={record}
+                target={decisionTargets.get(record)}
+              />
             ))}
           </ul>
         </>
@@ -182,6 +208,16 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
   );
 }
 
+// Decision-required statuses of the Kernel local owner snapshot contract.
+const decisionLabels = new Map([
+  ["owner_decision_needed", "Owner decision needed"],
+  ["comment", "Review comment"],
+  ["invalid", "Invalid review"],
+  ["rejected", "Review rejected"],
+  ["review_unknown", "Review outcome unknown"],
+  ["changes_requested", "Changes requested"],
+]);
+
 export default function KernelLineage({
   snapshot,
   visible,
@@ -195,11 +231,67 @@ export default function KernelLineage({
   let historical = 0,
     unknown = 0,
     unreadable = 0;
+  const pending: { record: KernelDecision; target: string; label: string }[] =
+    [];
+  const exactPending = new Set<string>();
+  const reviewRejections = new Map<string, Set<string>>();
   for (const row of snapshot.decisions) {
+    if (
+      row?.source !== "product-review" ||
+      row.applicability !== "pending" ||
+      !row.attempt ||
+      row.decisionId !== `rejection:${row.attempt}` ||
+      !row.status
+    )
+      continue;
+    const statuses = reviewRejections.get(row.decisionId) ?? new Set<string>();
+    statuses.add(row.status);
+    reviewRejections.set(row.decisionId, statuses);
+  }
+  let readableIndex = -1;
+  for (const row of snapshot.decisions) {
+    const label = row?.status ? decisionLabels.get(row.status) : undefined;
+    if (row !== null) readableIndex++;
     if (row === null) unreadable++;
     else if (row.applicability === "unknown") unknown++;
     else if (row.applicability === "historical") historical++;
-    else if (row.applicability === "pending") {
+    else if (
+      row.applicability === "pending" &&
+      row.attempt &&
+      row.decisionId &&
+      row.status &&
+      label
+    ) {
+      const isReport = row.source === "served-command";
+      const rejection =
+        isReport && row.decisionId === `rejection:${row.attempt}`
+          ? reviewRejections.get(row.decisionId)
+          : undefined;
+      // The report may say rejected for a retained changes-requested review.
+      // Keep the review row as evidence; never infer this alias in its absence.
+      if (
+        row.status === "rejected" &&
+        rejection?.has("changes_requested") &&
+        !rejection.has("rejected")
+      )
+        continue;
+      const key = JSON.stringify([
+        row.status === "review_unknown" && isReport
+          ? "product-review-operation"
+          : rejection?.has(row.status)
+            ? "product-review"
+            : row.source,
+        row.attempt,
+        row.decisionId,
+        row.status,
+      ]);
+      if (exactPending.has(key)) continue;
+      exactPending.add(key);
+      pending.push({
+        record: row,
+        target: `kernel-decision-${readableIndex}`,
+        label,
+      });
       if (row.status === "owner_decision_needed") ownerDecisions++;
       else if (row.status === "review_unknown") uncertainReviews++;
       else otherPending++;
@@ -223,6 +315,9 @@ export default function KernelLineage({
             <strong>Attention in this sample:</strong>{" "}
             {snapshot.decisions.length === 0 &&
               "No decision records in this sample. "}
+            {snapshot.decisions.length > 0 &&
+              pending.length === 0 &&
+              "No identified pending decisions in this sample. "}
             {ownerDecisions > 0 &&
               `Pending owner-decision records: ${ownerDecisions}. `}
             {uncertainReviews > 0 &&
@@ -247,11 +342,47 @@ export default function KernelLineage({
               "Kernel work-authority cutoff is unknown. "}
             This is not a complete action list or a grant to act.
           </p>
-          <p>
-            Showing up to eight pages starting at producer page{" "}
-            {snapshot.startPage}.
-          </p>
         </>
+      )}
+      {(!visible || pending.length > 0) && (
+        <details data-kernel-attention>
+          <summary>Review pending decisions in this sample</summary>
+          {visible ? (
+            <ul>
+              {pending.map(({ record, target, label }) => (
+                <li key={target}>
+                  <a
+                    id={`attention-${target}`}
+                    data-kernel-decision={`attention-${target}`}
+                    href={`#${target}`}
+                    onClick={(event) => {
+                      const destination = document.getElementById(target);
+                      if (!destination) return;
+                      event.preventDefault();
+                      const disclosure = destination.closest("details");
+                      if (disclosure) disclosure.open = true;
+                      destination.focus();
+                    }}
+                  >
+                    <strong>{label}</strong>
+                    {". Decision "}
+                    <Reference value={record.decisionId} />
+                    {"; attempt "}
+                    <Reference value={record.attempt} />
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>Checking the Console session before showing decisions.</p>
+          )}
+        </details>
+      )}
+      {visible && (
+        <p>
+          Showing up to eight pages starting at producer page{" "}
+          {snapshot.startPage}.
+        </p>
       )}
       <details>
         <summary>Inspect Kernel lineage and recorded evidence</summary>

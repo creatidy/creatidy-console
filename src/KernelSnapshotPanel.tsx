@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import KernelLineage, { type Snapshot } from "./KernelLineage";
 import type { KernelSnapshotStatus } from "../server/kernel-owner-transport";
 
@@ -47,11 +47,30 @@ export default function KernelSnapshotPanel({
   const hasSnapshot = useRef(false);
   const lineage = useRef<HTMLDivElement>(null);
   const readButton = useRef<HTMLButtonElement>(null);
+  const returnToEvidence = useRef<{
+    id: string;
+    fallback: HTMLElement;
+    generation: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const target = returnToEvidence.current;
+    returnToEvidence.current = null;
+    if (
+      target?.generation === generation.current &&
+      document.activeElement === target.fallback
+    ) {
+      const record = document.getElementById(target.id);
+      if (lineage.current?.contains(record)) record?.focus();
+    }
+  }, [visible]);
 
   useEffect(() => {
     let restoreOnReturn = false;
     const forgetFocus = () => {
       restoreOnReturn = false;
+      returnToEvidence.current = null;
     };
     const restoreFocus = () => {
       if (document.visibilityState !== "visible") return;
@@ -67,6 +86,7 @@ export default function KernelSnapshotPanel({
       active.current?.abort();
       active.current = null;
       hasSnapshot.current = false;
+      returnToEvidence.current = null;
       setSnapshot(undefined);
       setWindow(undefined);
       setPreviousWindows([]);
@@ -86,6 +106,17 @@ export default function KernelSnapshotPanel({
       active.current = checking = controller;
       const deadline = setTimeout(() => controller.abort(), 5000);
       setCheckingSnapshot(hasSnapshot.current);
+      const focused = document.activeElement;
+      const evidence = focused?.closest<HTMLElement>("[data-kernel-decision]");
+      const fallback = evidence?.closest("details")?.querySelector("summary");
+      if (evidence && fallback) {
+        fallback.focus();
+        returnToEvidence.current = {
+          id: evidence.id,
+          fallback,
+          generation: current,
+        };
+      }
       setVisible(false);
       const unconfirmed = () => {
         if (hasSnapshot.current) setMessage(hiddenMessage);

@@ -907,6 +907,8 @@ it.skipIf(!existsSync(chrome))(
       const hostile =
         '<img src=x onerror="window.ownerInjected=1">' + "x".repeat(2048);
       let snapshotReads = 0;
+      let secondTabRead;
+      let secondSnapshotReads = 0;
       const visitedPages = [];
       let busyLaterPage = true;
       let holdLaterPage = true;
@@ -925,10 +927,19 @@ it.skipIf(!existsSync(chrome))(
         attempt: null,
         commandId: "unmatched-owner-decision",
       };
-      await page.route("**/api/kernel/snapshot", async (route) => {
-        snapshotReads++;
+      const pendingDecision = {
+        source: "product-review",
+        status: "owner_decision_needed",
+        applicability: "pending",
+        attempt: "Attempt A",
+        decisionId: "rejection:Attempt A",
+      };
+      const snapshotHandler = async (route) => {
+        const isSecondTab = route.request().frame().page() === secondTabRead;
+        if (!isSecondTab) snapshotReads++;
+        else secondSnapshotReads++;
         const pageNumber = route.request().postDataJSON()?.page ?? 0;
-        visitedPages.push(pageNumber);
+        if (!isSecondTab) visitedPages.push(pageNumber);
         if (snapshotStatus !== "ready")
           return route.fulfill({ json: { status: snapshotStatus } });
         if (pageNumber === 10 && busyLaterPage) {
@@ -982,13 +993,44 @@ it.skipIf(!existsSync(chrome))(
                   attempt: "Attempt A",
                   decisionId: "changes-requested",
                 },
+                pendingDecision,
                 {
-                  source: "product-review",
+                  ...pendingDecision,
+                  decisionId: "non-decision-report",
+                  status: "accepted",
+                  source: "served-command",
+                },
+                {
+                  source: "served-command",
                   status: "owner_decision_needed",
                   applicability: "pending",
                   attempt: "Attempt A",
-                  decisionId: "exact-decision",
+                  commandId: "unbound-pending-report",
                 },
+                {
+                  ...pendingDecision,
+                  source: "served-command",
+                  commandId: "paired-report",
+                },
+                ...(isSecondTab
+                  ? [
+                      { ...pendingDecision, status: "changes_requested" },
+                      {
+                        ...pendingDecision,
+                        source: "served-command",
+                        commandId: "bound-command",
+                        decisionId: "bound-decision",
+                      },
+                      {
+                        source: "served-command",
+                        status: "review_unknown",
+                        applicability: "pending",
+                        attempt: "attempt a",
+                        decisionId: "unmatched-decision",
+                        commandId: "review-command",
+                      },
+                    ]
+                  : []),
                 {
                   source: "product-review-operation",
                   status: "review_unknown",
@@ -1027,6 +1069,7 @@ it.skipIf(!existsSync(chrome))(
                   attempt,
                   commandId: "shared-command-key",
                 })),
+                pendingDecision,
               ],
               correlations: [
                 {
@@ -1041,7 +1084,8 @@ it.skipIf(!existsSync(chrome))(
             },
           },
         });
-      });
+      };
+      await page.route("**/api/kernel/snapshot", snapshotHandler);
       expect(snapshotReads).toBe(0);
       snapshotStatus = "disconnected";
       await page.clock.fastForward(10000);
@@ -1077,6 +1121,57 @@ it.skipIf(!existsSync(chrome))(
       );
       expect(await workUnitCoverage.isVisible()).toBe(false);
       const attention = page.locator(".snapshot-attention");
+      const pendingSummary = page.getByText(
+        "Review pending decisions in this sample",
+        { exact: true },
+      );
+      const pendingDetails = pendingSummary.locator("..");
+      await pendingSummary.press("Enter");
+      expect(await pendingDetails.getByRole("listitem").count()).toBe(3);
+      expect(
+        await pendingDetails
+          .getByText('"rejection:Attempt A"', { exact: true })
+          .count(),
+      ).toBe(1);
+      expect(await pendingDetails.innerText()).not.toMatch(
+        /historical-decision|unmatched-owner-decision|shared-command-key|non-decision-report|unbound-pending-report/,
+      );
+      expect(await pendingDetails.innerText()).toContain(
+        "Review outcome unknown",
+      );
+      const pendingLink = pendingDetails.getByRole("link", {
+        name: 'Owner decision needed. Decision "rejection:Attempt A"; attempt "Attempt A"',
+        exact: true,
+      });
+      for (const moveFocus of [false, true]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        await page.route(
+          sessionCheckPath,
+          async (route) => {
+            started.resolve();
+            await release.promise;
+            await route.fallback();
+          },
+          { times: 1 },
+        );
+        await pendingLink.focus();
+        await page.clock.fastForward(10000);
+        try {
+          await started.promise;
+          await pendingLink.waitFor({ state: "detached" });
+          expect(await hasFocus(pendingSummary)).toBe(true);
+          if (moveFocus) await initialRead.focus();
+        } finally {
+          release.resolve();
+        }
+        await pendingLink.waitFor();
+        expect(await hasFocus(moveFocus ? initialRead : pendingLink)).toBe(
+          true,
+        );
+      }
+      expect(snapshotReads).toBe(1);
+      await pendingSummary.press("Enter");
       const mixed = await attention.innerText();
       expect(mixed).toContain(
         "Readable decision records with unknown applicability: 1.",
@@ -1086,8 +1181,57 @@ it.skipIf(!existsSync(chrome))(
       expect(mixed).toContain("Unreadable decision records: 1.");
       expect(mixed).not.toContain("No decision records");
       await page.getByText(/Kernel progress has a recorded gap/).waitFor();
-      await lineage.press("Enter");
-      await page.getByText('"exact-decision"', { exact: true }).waitFor();
+      await pendingSummary.press("Enter");
+      const exactLink = pendingDetails.getByRole("link", {
+        name: 'Owner decision needed. Decision "rejection:Attempt A"; attempt "Attempt A"',
+        exact: true,
+      });
+      await exactLink.press("Enter");
+      const lineageDetails = lineage.locator("..");
+      await lineageDetails
+        .getByText('"non-decision-report"', { exact: true })
+        .waitFor();
+      await lineageDetails
+        .getByText(/Recorded command key: "unbound-pending-report"/)
+        .waitFor();
+      expect(await lineageDetails.evaluate((node) => node.open)).toBe(true);
+      expect(
+        await page.evaluate(() => document.activeElement.textContent),
+      ).toContain('"rejection:Attempt A"');
+      const targetId = await page.evaluate(() => document.activeElement.id);
+      for (const moveFocus of [false, true]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        await page.route(
+          sessionCheckPath,
+          async (route) => {
+            started.resolve();
+            await release.promise;
+            await route.fallback();
+          },
+          { times: 1 },
+        );
+        await page.locator(`#${targetId}`).focus();
+        await page.clock.fastForward(10000);
+        try {
+          await started.promise;
+          await page.locator(`#${targetId}`).waitFor({ state: "detached" });
+          expect(await hasFocus(lineage)).toBe(true);
+          if (moveFocus) await initialRead.focus();
+        } finally {
+          release.resolve();
+        }
+        await page.locator(`#${targetId}`).waitFor();
+        expect(
+          await hasFocus(
+            moveFocus ? initialRead : page.locator(`#${targetId}`),
+          ),
+        ).toBe(true);
+      }
+      await lineageDetails
+        .getByText('"rejection:Attempt A"', { exact: true })
+        .first()
+        .waitFor();
       await page.setViewportSize({ width: 320, height: 640 });
       await assertReflow();
       await page.setViewportSize({ width: 1280, height: 720 });
@@ -1103,7 +1247,7 @@ it.skipIf(!existsSync(chrome))(
       const linkedUnit = page
         .getByRole("listitem")
         .filter({ hasText: /^Work unit / });
-      expect(await linkedUnit.textContent()).toContain("exact-decision");
+      expect(await linkedUnit.textContent()).toContain("rejection:Attempt A");
       expect(await linkedUnit.textContent()).toContain("satisfaction-id");
       await linkedUnit
         .getByText("The active attempt record is unavailable in this sample.")
@@ -1124,10 +1268,10 @@ it.skipIf(!existsSync(chrome))(
         await id(1).evaluate((node) => getComputedStyle(node).whiteSpace),
       ).toBe("break-spaces");
       expect(await linkedAttempts.nth(0).textContent()).toContain(
-        '"exact-decision"',
+        '"rejection:Attempt A"',
       );
       expect(await linkedAttempts.nth(1).textContent()).not.toContain(
-        '"exact-decision"',
+        '"rejection:Attempt A"',
       );
       expect(await linkedAttempts.nth(0).textContent()).not.toContain(
         '"distinct-invisible-id-decision"',
@@ -1147,11 +1291,20 @@ it.skipIf(!existsSync(chrome))(
         expect(await row.textContent()).toContain(
           'Recorded command key: "shared-command-key"',
         );
-        await row.getByText(/Exact command correlation unavailable/).waitFor();
+        await row
+          .getByText(
+            /Recorded command key: "shared-command-key".*Exact command correlation unavailable/,
+          )
+          .waitFor();
       }
-      await page.getByText('"unmatched-decision"', { exact: true }).waitFor();
+      await lineageDetails
+        .getByText('"unmatched-decision"', { exact: true })
+        .waitFor();
       for (const [decisionId, classification] of [
-        ["exact-decision", "owner_decision_needed (applicability: pending)"],
+        [
+          "rejection:Attempt A",
+          "owner_decision_needed (applicability: pending)",
+        ],
         [
           "historical-decision",
           "owner_decision_needed (applicability: historical)",
@@ -1159,8 +1312,9 @@ it.skipIf(!existsSync(chrome))(
         ["changes-requested", "changes_requested (applicability: pending)"],
         ["unmatched-decision", "review_unknown (applicability: pending)"],
       ]) {
-        const item = page
+        const item = lineageDetails
           .getByText(JSON.stringify(decisionId), { exact: true })
+          .first()
           .locator("..");
         expect(await item.innerText()).toContain(classification);
       }
@@ -1196,6 +1350,7 @@ it.skipIf(!existsSync(chrome))(
       expect(await page.evaluate(() => window.ownerInjected)).toBeUndefined();
       await page.getByRole("button", { name: "Next pages" }).click();
       await page.getByText(/Unreadable decision records: 1\./).waitFor();
+      expect(await pendingSummary.count()).toBe(0);
       expect(await attention.innerText()).not.toMatch(
         /No decision records|unknown applicability:|Pending owner-decision records:/,
       );
@@ -1338,6 +1493,10 @@ it.skipIf(!existsSync(chrome))(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
       const readsBeforeClosure = snapshotReads;
+      await verifyIndependentTab();
+      await initialRead.press("Enter");
+      await pendingSummary.waitFor();
+      const readsAfterTab = snapshotReads;
       for (const [index, failReturn, moveFocus] of [
         [0, false, false],
         [1, true, false],
@@ -1365,6 +1524,7 @@ it.skipIf(!existsSync(chrome))(
           await switchVisibility("visible");
           await started.promise;
           expect(await lineage.count()).toBe(0);
+          expect(await pendingSummary.count()).toBe(0);
           expect(await hasFocus(initialRead)).toBe(false);
           if (moveFocus) await previousPages.focus();
         } finally {
@@ -1378,9 +1538,12 @@ it.skipIf(!existsSync(chrome))(
             .poll(() => hasFocus(initialRead), { timeout: 2000 })
             .toBe(true);
         }
-        expect(snapshotReads).toBe(readsBeforeClosure + index);
+        expect(snapshotReads).toBe(readsAfterTab + index);
         await initialRead.press("Enter");
         await lineage.waitFor();
+        expect(
+          await pendingSummary.locator("..").evaluate((node) => node.open),
+        ).toBe(false);
       }
       await lineage.press("Enter");
       expect(await hasFocus(lineage)).toBe(true);
@@ -1391,13 +1554,13 @@ it.skipIf(!existsSync(chrome))(
       );
       await unavailable.waitFor({ timeout: 3000 });
       expect(await page.getByText("Sampled work units").count()).toBe(0);
-      expect(snapshotReads).toBe(readsBeforeClosure + 3);
+      expect(snapshotReads).toBe(readsAfterTab + 3);
       expect(
         await hasFocus(page.getByRole("button", { name: "Read snapshot" })),
       ).toBe(true);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await unavailable.waitFor();
-      expect(snapshotReads).toBe(readsBeforeClosure + 4);
+      expect(snapshotReads).toBe(readsAfterTab + 4);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(await unavailable.isVisible()).toBe(true);
@@ -1423,6 +1586,88 @@ it.skipIf(!existsSync(chrome))(
       ).toBe(0);
       await page.unroute(sessionCheckPath);
       await page.unroute("**/api/kernel/snapshot");
+      async function verifyIndependentTab() {
+        secondTabRead = await context.newPage();
+        try {
+          await secondTabRead.route(sessionCheckPath, (route) =>
+            route.fulfill({
+              json: { authenticated: true, snapshotStatus: "ready" },
+            }),
+          );
+          await secondTabRead.route("**/api/kernel/snapshot", snapshotHandler);
+          await secondTabRead.goto(origin);
+          const secondRead = secondTabRead.getByRole("button", {
+            name: "Read snapshot",
+          });
+          await secondRead.waitFor();
+          const secondSummary = secondTabRead.getByText(
+            "Review pending decisions in this sample",
+            { exact: true },
+          );
+          expect(await secondSummary.count()).toBe(0);
+          expect(secondSnapshotReads).toBe(0);
+          snapshotStatus = "ready";
+          await secondRead.click();
+          await secondSummary.press("Enter");
+          const links = secondSummary.locator("..");
+          expect(
+            await secondSummary
+              .locator("..")
+              .getByRole("link", {
+                name: /Review outcome unknown.*"unmatched-decision"/,
+              })
+              .count(),
+          ).toBe(1);
+          for (const [label, status] of [
+            ["Owner decision needed", "owner_decision_needed"],
+            ["Changes requested", "changes_requested"],
+          ]) {
+            await links
+              .getByRole("link", {
+                name: `${label}. Decision "rejection:Attempt A"; attempt "Attempt A"`,
+                exact: true,
+              })
+              .press("Enter");
+            expect(
+              await secondTabRead.evaluate(
+                () => document.activeElement.textContent,
+              ),
+            ).toContain(`${status} (applicability: pending)`);
+          }
+          await secondSummary
+            .locator("..")
+            .getByRole("link", {
+              name: /Owner decision needed.*"bound-decision"/,
+            })
+            .press("Enter");
+          expect(
+            await secondTabRead.evaluate(
+              () => document.activeElement.textContent,
+            ),
+          ).toContain('"bound-command"');
+          expect(secondSnapshotReads).toBe(1);
+          await secondTabRead.reload();
+          await secondRead.waitFor();
+          expect(await secondSummary.count()).toBe(0);
+          expect(
+            await secondTabRead
+              .getByText('"bound-decision"', { exact: true })
+              .count(),
+          ).toBe(0);
+          expect(secondSnapshotReads).toBe(1);
+          await secondRead.press("Enter");
+          await secondSummary.press("Enter");
+          await links
+            .getByRole("link", {
+              name: /Owner decision needed.*"bound-decision"/,
+            })
+            .waitFor();
+          expect(secondSnapshotReads).toBe(2);
+          expect(snapshotReads).toBe(readsBeforeClosure);
+        } finally {
+          await secondTabRead.close();
+        }
+      }
       await page
         .getByLabel("Owner password", { exact: true })
         .fill("synthetic-owner-password");
