@@ -32,7 +32,11 @@ function Decision({
   target?: string | undefined;
 }) {
   return (
-    <li id={target} tabIndex={target ? -1 : undefined}>
+    <li
+      id={target}
+      data-kernel-decision={target}
+      tabIndex={target ? -1 : undefined}
+    >
       <strong>{fact(record.status)}</strong> (applicability:{" "}
       {record.applicability}); source: <code>{record.source}</code>; attempt:{" "}
       <Reference value={record.attempt} />.
@@ -229,7 +233,9 @@ export default function KernelLineage({
       // A served command key alone does not bind an exact subject.
       if (row.attempt && row.decisionId) {
         const key = JSON.stringify([
-          row.source,
+          row.status === "review_unknown" && row.source === "served-command"
+            ? "product-review-operation"
+            : row.source,
           row.attempt,
           row.decisionId,
           row.status,

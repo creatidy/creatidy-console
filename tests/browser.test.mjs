@@ -1001,6 +1001,14 @@ it.skipIf(!existsSync(chrome))(
                         commandId: "bound-command",
                         decisionId: "bound-decision",
                       },
+                      {
+                        source: "served-command",
+                        status: "review_unknown",
+                        applicability: "pending",
+                        attempt: "attempt a",
+                        decisionId: "unmatched-decision",
+                        commandId: "review-command",
+                      },
                     ]
                   : []),
                 {
@@ -1159,6 +1167,36 @@ it.skipIf(!existsSync(chrome))(
       expect(
         await page.evaluate(() => document.activeElement.textContent),
       ).toContain('"exact-decision"');
+      const targetId = await page.evaluate(() => document.activeElement.id);
+      for (const moveFocus of [false, true]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        await page.route(
+          sessionCheckPath,
+          async (route) => {
+            started.resolve();
+            await release.promise;
+            await route.fallback();
+          },
+          { times: 1 },
+        );
+        await page.locator(`#${targetId}`).focus();
+        await page.clock.fastForward(10000);
+        try {
+          await started.promise;
+          await page.locator(`#${targetId}`).waitFor({ state: "detached" });
+          expect(await hasFocus(lineage)).toBe(true);
+          if (moveFocus) await initialRead.focus();
+        } finally {
+          release.resolve();
+        }
+        await page.locator(`#${targetId}`).waitFor();
+        expect(
+          await hasFocus(
+            moveFocus ? initialRead : page.locator(`#${targetId}`),
+          ),
+        ).toBe(true);
+      }
       await lineageDetails
         .getByText('"exact-decision"', { exact: true })
         .first()
@@ -1531,6 +1569,12 @@ it.skipIf(!existsSync(chrome))(
           name: '"exact-decision"',
           exact: true,
         });
+        expect(
+          await secondSummary
+            .locator("..")
+            .getByRole("link", { name: '"unmatched-decision"' })
+            .count(),
+        ).toBe(1);
         expect(await secondLinks.count()).toBe(2);
         expect(await secondLinks.first().locator("..").innerText()).toContain(
           "Owner decision needed",
