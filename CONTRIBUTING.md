@@ -76,6 +76,218 @@ dependencies; it is not a packaged installation or producer-integration receipt.
 | `make bootstrap` | Issue short-lived local first-owner authority                        |
 | `make start`     | Serve the built UI and authenticated API from one origin             |
 
+## Local Installation Outside a Checkout
+
+Use a pinned Console **source archive** with `package-lock.json`, `.npmrc`,
+`LICENSE` and `NOTICE`. This is a build-on-install procedure: the archive ships
+no Node runtime, `node_modules`, native binaries, credentials, or built browser
+bundle. Use the public npm registry and the locked `npm ci` under `make install`
+with lifecycle scripts disabled. It checks tarballs against the lockfile
+integrity values. The platform Argon2 binary is obtained directly from npm, not
+redistributed by Console. Leave dependency notices in place; `make build` puts
+the project license, NOTICE and bundled browser dependency licenses in `dist`.
+Do not redistribute the assembled tree, native dependencies or Node as a release
+on the strength of this procedure. The tested baseline is Linux x86-64 (WSL2),
+Node 24.19.0, npm 11.17.0 and Chrome 158.0.8127.36 on the same trusted host.
+This does not establish other platforms, browsers, or native Kernel support.
+
+On a trusted source machine, choose a full, verified canonical commit and export
+it from a trusted checkout. The example assumes an unused archive filename;
+retain the exact commit and archive checksum in the installation record.
+
+```sh
+git archive --format=tar --output=console-source.tar "$REVISION"
+sha256sum console-source.tar > console-source.tar.sha256
+```
+
+On the target, verify the digest against the trusted export record before
+extraction. A digest identifies bytes; it does not independently authenticate an
+unknown publisher. Use a clean trusted shell and the pinned toolchain. Create an
+empty owner-controlled directory for the revision, outside any checkout, and
+keep the state directory separate. These commands assume the two archive files
+are in the current directory and `REVISION` is the verified full commit:
+
+```sh
+umask 077
+APP="$HOME/.local/opt/creatidy-console/$REVISION"
+sha256sum --check console-source.tar.sha256 &&
+  mkdir -p -- "${APP%/*}" && mkdir -- "$APP" &&
+  tar -xf console-source.tar -C "$APP" &&
+  (cd "$APP" && npm_config_registry=https://registry.npmjs.org make install && make build)
+```
+
+Stop on any failure. Do not start an incompletely prepared directory. Record the
+absolute app path, absolute state path, bind address and exact browser origin
+together as the **active installation settings**. For a new install this is the
+prepared `APP`, state at `$HOME/.local/share/creatidy-console`, bind at
+`127.0.0.1` and origin `http://localhost:4173`.
+
+For initial setup, every restart (including after reboot), update and rollback,
+set `APP` to the recorded app path in a clean shell and export the recorded
+`CONSOLE_STATE_DIR`, `CONSOLE_BIND_HOST` and `CONSOLE_ORIGIN`. Do not inherit a
+custom static directory, Kernel launch settings, Node preloads or custom
+native-library paths. Run `make bootstrap` from the active app directory only
+for first owner setup, with those same variables set. For every start use:
+
+```sh
+(cd "${APP:?set the active app path}" &&
+  CONSOLE_STATE_DIR="${CONSOLE_STATE_DIR:?export the active state path}" \
+  CONSOLE_BIND_HOST="${CONSOLE_BIND_HOST:?export the active loopback bind}" \
+  CONSOLE_ORIGIN="${CONSOLE_ORIGIN:?export the exact active origin}" \
+  make start)
+```
+
+Open the exact recorded origin on the same machine, complete owner setup on the
+first run and sign in. Stop the foreground server before switching builds. Use
+the existing Router CLI described below; no Kernel addon, descriptor, MI service
+or MI file is required. Router credentials come from Router's scoped observer
+administration, never from Console setup. In a shared browser profile, use
+different hostnames for Console and Router administration, even if the optional
+administration link is disabled. For example, use `localhost` for Console and
+`127.0.0.1` for Router administration when Router supports that address.
+Different ports do not isolate cookies. Keep both listeners on loopback and use
+each application's configured origin. Loopback HTTP requires a trusted host and
+is not confidential from untrusted local users or processes. No proxies, LAN
+exposure, remote clients or publication are covered; do not use `make preview`
+to run the installed app.
+
+### Update and Rollback
+
+Use the stopped-writer, complete-backup and compatible-restore approach from
+[Foundry's upgrade notes](https://forgejo.creatidy.com/Creatidy/foundry/src/commit/7edcd82361ddd5778cbc8a6c5ab271eedd6513bd/README.md#upgrade-backup-and-recovery).
+No Foundry runtime or automation is needed.
+
+1. Prepare the new verified revision in a **different** directory. Retain the
+   installed prior build, its exact inputs and the working origin and state
+   settings. A changed browser origin is not an update compatibility test.
+2. Stop Console and verify no writer, including the local setup or Router CLI,
+   is using the state. Back up the **entire** initialized `CONSOLE_STATE_DIR` to
+   a new owner-only directory on trusted storage. For example, with an
+   operator-selected private backup parent outside the app and state trees:
+
+   ```sh
+   umask 077
+   SOURCE=$(realpath -e -- "${CONSOLE_STATE_DIR:?set the active state path}") &&
+     test "$SOURCE" != / && test -d "$SOURCE" &&
+     test -f "$SOURCE/console.sqlite" && test -s "$SOURCE/clock-guard" &&
+     node -e 'const db = new (require("node:sqlite").DatabaseSync)(process.argv[1], { readOnly: true }); process.exitCode = db.prepare("SELECT 1 FROM owner WHERE id = 1").get() ? 0 : 1; db.close();' "$SOURCE/console.sqlite" &&
+     BACKUP_DIR=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/console.XXXXXXXX") &&
+     BACKUP="$BACKUP_DIR/state.tar" &&
+     tar -cf "$BACKUP" -C "$SOURCE" . &&
+     tar -df "$BACKUP" -C "$SOURCE" &&
+     BACKUP_DIGEST=$(sha256sum < "$BACKUP") && BACKUP_DIGEST=${BACKUP_DIGEST%% *}
+   ```
+
+   Stop if any step fails. The read-only initialization check prints no owner
+   data. Verify owner-only permissions on the state tree, backup directory and
+   archive. Record the absolute archive path and `BACKUP_DIGEST` privately with
+   the prior build and startup settings, separately from the archive. Do not
+   regenerate that digest at restore. The archive holds the entire state tree,
+   including `console.sqlite`, `clock-guard`, and Router configuration if
+   present. Backups include credentials, hashes and signing material; never
+   upload them or attach them to diagnostics. Retain only as long as required
+   for recovery and remove obsolete copies using the host's private-data policy.
+
+3. Use the guarded startup command above with `APP` set to the new build, and
+   the same state path, bind address and origin. Use only one writer. Verify the
+   build serves the expected UI, the original owner can sign in, and the
+   existing Router configuration works on explicit refresh. A startup failure
+   can occur after a write; never assume it left state unchanged. Unsupported
+   state versions fail closed: do not edit schema markers or start with an empty
+   state as a repair. Router projections are process-local and rebuild on
+   explicit refresh; they have no persisted cache to migrate. Record the new app
+   path as active only after verification succeeds.
+4. To roll back, stop the new build. Preserve its state privately for diagnosis;
+   do not overwrite it. Keep `CONSOLE_STATE_DIR` pointing to the rejected state
+   for this verification. Set `OLD_APP` to the retained absolute app path and
+   `BACKUP` and `BACKUP_DIGEST` from the original private record. In the same
+   shell, create and verify a new recovery copy; retain the exact path returned
+   by `mktemp` rather than retyping it:
+
+   ```sh
+   umask 077
+   REJECTED=$(realpath -e -- "${CONSOLE_STATE_DIR:?set the rejected state path}") &&
+     BACKUP=$(realpath -e -- "${BACKUP:?set the verified archive path}") &&
+     test -f "$BACKUP" &&
+     ACTUAL_DIGEST=$(sha256sum < "$BACKUP") &&
+     test "${ACTUAL_DIGEST%% *}" = "${BACKUP_DIGEST:?set the original recorded digest}" &&
+     RECOVERY_STATE_DIR=$(mktemp -d "${PRIVATE_BACKUP_PARENT:?set the private backup parent}/recovery.XXXXXXXX") &&
+     RECOVERY_STATE_DIR=$(realpath -e -- "$RECOVERY_STATE_DIR") &&
+     test "$RECOVERY_STATE_DIR" != "$REJECTED" &&
+     tar -xf "$BACKUP" -C "$RECOVERY_STATE_DIR" &&
+     test -s "$RECOVERY_STATE_DIR/console.sqlite" &&
+     test -s "$RECOVERY_STATE_DIR/clock-guard" &&
+     tar -df "$BACKUP" -C "$RECOVERY_STATE_DIR"
+   ```
+
+   Stop if any step fails or permissions are not owner-only. This verifies the
+   new destination against the full backup of the initialized installation,
+   before running a Console command that can open or create state. In this same
+   shell, with the server still stopped, revoke sessions in the verified copy:
+
+   ```sh
+   (cd "${OLD_APP:?set the prior app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the recovery state directory}" \
+     node server/bootstrap.ts revoke-sessions)
+   ```
+
+   Do not start recovery unless revocation succeeds. Check restored Router
+   settings while the server is still stopped. If a connection should no longer
+   exist, clear it in the recovery copy:
+
+   ```sh
+   (cd "${OLD_APP:?set the prior app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the recovery state directory}" \
+     node server/router-cli.ts clear)
+   ```
+
+   If reconfiguring the connection, instead use the authorized observer origin
+   and an absolute path to the private observer key file, supplying the key on
+   stdin:
+
+   ```sh
+   (cd "${OLD_APP:?set the prior app directory}" &&
+     CONSOLE_STATE_DIR="${RECOVERY_STATE_DIR:?set the recovery state directory}" \
+     node server/router-cli.ts set "${ROUTER_OBSERVER_ORIGIN:?set the observer origin}" \
+     < "${OBSERVER_KEY_FILE:?set the private key file path}")
+   ```
+
+   Stop if the selected Router configuration command fails. Local removal does
+   not revoke the producer credential; revoke a lost or compromised key in
+   Router itself. Record the prior app path and recovery state directory as
+   active, with the original bind and exact origin. For the first recovery start
+   and every later start, use the guarded startup command above with those
+   recorded values from a clean shell, **without a Kernel owner descriptor**.
+   Sign in again. See the command journal continuity limit below. A restore
+   discards Console writes made after the backup and does not undo any producer
+   effects.
+
+Removing an obsolete app directory or discarding an in-memory view does not
+delete Console state, cancel a task or alter producer state. Keep app files,
+private state and backups separate; don't remove state to uninstall app files.
+There is no automatic migration rollback, export/upload or release implied by
+this procedure. Use [security guidance](SECURITY.md) for non-sensitive
+reporting; do not disclose secrets or private metadata in a public issue.
+
+### Installation Verification
+
+With two separately built, trusted archive installs and locked development
+dependencies available in a trusted checkout, run from the checkout:
+
+```sh
+node tests/installed-lifecycle.mjs "$OLD_APP" "$NEW_APP"
+```
+
+Use absolute paths. The older build used for #11 is
+`a21915b8d97e78baf843d05be214039fe1e25867`; the newer build must have different
+browser assets. Both use state schema 3 for the verified compatible pair, so no
+schema migration is needed for that pair. The test uses isolated synthetic state
+and the documented Router observer v1 snapshot/replay contract at
+`8fc4f91ff1aa4c52f4738d436fc2ac12d0b8acb1`. It does not talk to a real producer,
+modify either installation, or prove another revision pair. The usual
+`make check` is checkout validation, not installation evidence. See the #11
+delivery record for the exact candidate and results.
+
 ### Experimental Supervised Owner Channel
 
 The optional Linux-only descriptor check does not establish installed producer
