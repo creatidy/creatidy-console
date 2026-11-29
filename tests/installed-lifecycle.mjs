@@ -130,11 +130,16 @@ function cli(app, directory, args, { input, fail } = {}) {
   } else assert.equal(result.status, 0, result.stderr);
 }
 
-async function start(app, directory, fail) {
+async function start(app, directory, fail, overrides = {}) {
   exposed = false;
   child = spawn(process.execPath, ["server/main.ts"], {
     cwd: app,
-    env: { ...env, CONSOLE_STATE_DIR: directory, CONSOLE_ORIGIN: origin },
+    env: {
+      ...env,
+      CONSOLE_STATE_DIR: directory,
+      CONSOLE_ORIGIN: origin,
+      ...overrides,
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   processExit = once(child, "close");
@@ -150,7 +155,7 @@ async function start(app, directory, fail) {
   const running = new Promise((resolve) =>
     child.stdout.on("data", (chunk) => {
       collect(chunk);
-      if (log.includes(`Creatidy Console listening at ${origin}`)) resolve();
+      if (log.includes("Creatidy Console listening at ")) resolve();
     }),
   );
   const closed = processExit.then(([code]) => {
@@ -187,7 +192,7 @@ async function stop(signal = "SIGTERM") {
 async function request(
   path,
   status,
-  { cookie, body, method, headers = {} } = {},
+  { cookie, body, method, originHeader = origin, headers = {} } = {},
 ) {
   const response = await fetch(`${origin}${path}`, {
     method,
@@ -195,7 +200,7 @@ async function request(
     signal: AbortSignal.timeout(5000),
     headers: {
       ...(cookie && { cookie }),
-      ...(method === "POST" && { origin }),
+      ...(method === "POST" && originHeader && { origin: originHeader }),
       ...(body && { "content-type": "application/json" }),
       ...headers,
     },
@@ -337,6 +342,18 @@ try {
   );
   await stop();
 
+  const invalidLaunch = join(home, "invalid-launch");
+  await start(newApp, invalidLaunch, /HTTP binding must be loopback/, {
+    // A non-loopback value that cannot expose a real listener even on regression.
+    CONSOLE_BIND_HOST: "non-loopback.invalid",
+  });
+  await stop();
+  await start(newApp, invalidLaunch, /HTTPS requires a configured TLS/, {
+    CONSOLE_ORIGIN: origin.replace("http:", "https:"),
+  });
+  await stop();
+  assert(!existsSync(invalidLaunch), "Invalid launch opened private state");
+
   await start(newApp, state);
   assert.equal((await request("/", 200)).text, index(newApp));
   assert.equal(
@@ -346,6 +363,13 @@ try {
   );
   const newCookie = await login();
   assert.equal((await readRouter(newCookie)).status, "configured");
+  for (const originHeader of [null, "http://wrong.invalid"]) {
+    await request("/api/router/refresh", 403, {
+      method: "POST",
+      cookie: newCookie,
+      originHeader,
+    });
+  }
   await page.reload();
   await page.getByRole("heading", { name: "Your console" }).waitFor();
   await page
