@@ -67,6 +67,7 @@ export default function MiSnapshotPanel({
     let restoreAfterHide = false;
     const forget = () => {
       restoreAfterHide = false;
+      restoreEvidenceFocus.current = false;
     };
     const restoreFallback = () => {
       if (restoreAfterHide && document.activeElement === document.body)

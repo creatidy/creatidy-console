@@ -694,6 +694,61 @@ it.skipIf(!existsSync(chrome))(
           return rect.top >= 0 && rect.bottom <= window.innerHeight;
         }),
       ).toBe(true);
+      const miHeading = page.getByRole("heading", {
+        name: "Model Intelligence offline file",
+      });
+      const moveToTransientKernelControl = () =>
+        page.evaluate(() => {
+          // Model a different view disposing of a control the user just focused.
+          const control = document.createElement("button");
+          control.textContent = "Synthetic transient Kernel control";
+          document
+            .getElementById("kernel-snapshot-heading")
+            .parentElement.append(control);
+          control.focus();
+          if (document.activeElement !== control)
+            throw new Error("Synthetic control did not receive focus");
+          control.remove();
+        });
+      const assertNoMiFocusAfterMove = async (fail) => {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const handled = Promise.withResolvers();
+        const holdAfterFocusMove = async (route) => {
+          started.resolve();
+          await release.promise;
+          try {
+            if (fail) await route.abort("failed");
+            else await route.fallback();
+          } finally {
+            handled.resolve();
+          }
+        };
+        await page.route("**/api/kernel/session-check", holdAfterFocusMove);
+        try {
+          await disclosure.focus();
+          await page.clock.fastForward(10000);
+          await started.promise;
+          await disclosure.waitFor({ state: "detached" });
+          await moveToTransientKernelControl();
+        } finally {
+          release.resolve();
+          await handled.promise;
+          await page.unroute("**/api/kernel/session-check", holdAfterFocusMove);
+        }
+        if (fail) {
+          await page
+            .getByText(
+              "Offline result hidden. Select the file again to inspect it.",
+            )
+            .waitFor();
+          expect(await hasFocus(miHeading)).toBe(false);
+        } else {
+          await disclosure.waitFor();
+          expect(await hasFocus(disclosure)).toBe(false);
+        }
+      };
+      await assertNoMiFocusAfterMove(false);
       await page
         .getByLabel("Previous offline snapshot (optional, maximum 256 KiB)")
         .setInputFiles(file);
@@ -740,6 +795,11 @@ it.skipIf(!existsSync(chrome))(
         ),
       ).toBe(true);
       await page.unroute("**/api/kernel/session-check", failMiRecheck);
+      await page
+        .getByLabel("Select a current publication snapshot (maximum 256 KiB)")
+        .setInputFiles(unrelated);
+      await disclosure.waitFor();
+      await assertNoMiFocusAfterMove(true);
       await page.reload();
       await page.getByRole("heading", { name: "Your console" }).waitFor();
       expect(await page.getByText(/Comparison of supplied files/).count()).toBe(
