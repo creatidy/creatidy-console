@@ -120,6 +120,18 @@ asleep/offline is never guaranteed merely by installing a PWA. Implementation
 targets and polling limits require measured evidence, not invented numeric
 performance promises.
 
+The local Kernel attention disclosure shows identified pending decisions from
+the currently visible, explicitly requested snapshot window. Identical
+source/attempt/decision/condition records in that window count once; different
+conditions and subjects are not merged. Unbound records remain counted without
+inventing identities. Historical, unknown, omitted and incomplete evidence
+remain distinguishable, and the raw lineage retains the original sample. Closing
+the disclosure does not acknowledge anything. Each tab reconstructs its view
+with an explicit read after refresh, restart or lost visibility; there is no
+notification queue, durable preference, migration, cross-tab suppression or
+background delivery. Unconfirmed or revoked access hides the sample under the
+existing session gate.
+
 ### Acceptance for Delivered Views
 
 The scoped

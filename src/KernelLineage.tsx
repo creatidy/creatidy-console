@@ -24,9 +24,15 @@ function Reference({ value }: { value: string | null | undefined }) {
   return <code className="kernel-reference">{exact}</code>;
 }
 
-function Decision({ record }: { record: KernelDecision }) {
+function Decision({
+  record,
+  target,
+}: {
+  record: KernelDecision;
+  target?: string | undefined;
+}) {
   return (
-    <li>
+    <li id={target} tabIndex={target ? -1 : undefined}>
       <strong>{fact(record.status)}</strong> (applicability:{" "}
       {record.applicability}); source: <code>{record.source}</code>; attempt:{" "}
       <Reference value={record.attempt} />.
@@ -70,9 +76,13 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
   const units = snapshot.workUnits.filter((row) => row !== null);
   const attempts = snapshot.attempts.filter((row) => row !== null);
   const decisions = snapshot.decisions.filter((row) => row !== null);
+  const decisionTargets = new Map(
+    decisions.map((row, index) => [row, `kernel-decision-${index}`]),
+  );
   const correlations = snapshot.correlations.filter((row) => row !== null);
   const unitIds = new Set(units.map(([id]) => id));
   const attemptIds = new Set(attempts.map(([id]) => id));
+  const anchoredAttempts = new Set<string>();
   const otherAttempts = attempts.filter(([, unit]) => !unitIds.has(unit));
   const otherDecisions = decisions.filter(
     ({ attempt }) => !attemptIds.has(attempt),
@@ -87,6 +97,8 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
   ) {
     const references = correlations.filter((row) => row.attempt === id);
     const outcomes = decisions.filter((row) => row.attempt === id);
+    const anchorOutcomes = id != null && !anchoredAttempts.has(id);
+    if (id != null) anchoredAttempts.add(id);
     return (
       <li key={index}>
         Attempt <Reference value={id} />: {status}; work unit:{" "}
@@ -106,7 +118,13 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
         {outcomes.length ? (
           <ul>
             {outcomes.map((record, index) => (
-              <Decision key={index} record={record} />
+              <Decision
+                key={index}
+                record={record}
+                target={
+                  anchorOutcomes ? decisionTargets.get(record) : undefined
+                }
+              />
             ))}
           </ul>
         ) : (
@@ -162,7 +180,11 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
               <Correlation key={`reference-${index}`} record={record} />
             ))}
             {otherDecisions.map((record, index) => (
-              <Decision key={`decision-${index}`} record={record} />
+              <Decision
+                key={`decision-${index}`}
+                record={record}
+                target={decisionTargets.get(record)}
+              />
             ))}
           </ul>
         </>
@@ -195,11 +217,30 @@ export default function KernelLineage({
   let historical = 0,
     unknown = 0,
     unreadable = 0;
+  const pending: { record: KernelDecision; target: string }[] = [];
+  const exactPending = new Set<string>();
+  let readableIndex = -1;
   for (const row of snapshot.decisions) {
+    if (row !== null) readableIndex++;
     if (row === null) unreadable++;
     else if (row.applicability === "unknown") unknown++;
     else if (row.applicability === "historical") historical++;
     else if (row.applicability === "pending") {
+      // A served command key alone does not bind an exact subject.
+      if (row.source !== "served-command" && row.attempt && row.decisionId) {
+        const key = JSON.stringify([
+          row.source,
+          row.attempt,
+          row.decisionId,
+          row.status,
+        ]);
+        if (exactPending.has(key)) continue;
+        exactPending.add(key);
+        pending.push({
+          record: row,
+          target: `kernel-decision-${readableIndex}`,
+        });
+      }
       if (row.status === "owner_decision_needed") ownerDecisions++;
       else if (row.status === "review_unknown") uncertainReviews++;
       else otherPending++;
@@ -247,6 +288,42 @@ export default function KernelLineage({
               "Kernel work-authority cutoff is unknown. "}
             This is not a complete action list or a grant to act.
           </p>
+          {pending.length > 0 && (
+            <details>
+              <summary>Review pending decisions in this sample</summary>
+              <ul>
+                {pending.map(({ record, target }) => (
+                  <li key={target}>
+                    <strong>
+                      {record.status === "owner_decision_needed"
+                        ? "Owner decision needed"
+                        : record.status === "review_unknown"
+                          ? "Review outcome unknown"
+                          : record.status === "changes_requested"
+                            ? "Changes requested"
+                            : "Other pending condition"}
+                    </strong>
+                    {". Decision "}
+                    <a
+                      href={`#${target}`}
+                      onClick={(event) => {
+                        const destination = document.getElementById(target);
+                        if (!destination) return;
+                        event.preventDefault();
+                        const disclosure = destination.closest("details");
+                        if (disclosure) disclosure.open = true;
+                        destination.focus();
+                      }}
+                    >
+                      <Reference value={record.decisionId} />
+                    </a>
+                    {"; attempt "}
+                    <Reference value={record.attempt} />
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           <p>
             Showing up to eight pages starting at producer page{" "}
             {snapshot.startPage}.
