@@ -112,7 +112,7 @@ umask 077
 APP="$HOME/.local/opt/creatidy-console/$REVISION"
 export CONSOLE_STATE_DIR="$HOME/.local/share/creatidy-console"
 export CONSOLE_BIND_HOST=127.0.0.1
-export CONSOLE_ORIGIN=http://127.0.0.1:4173
+export CONSOLE_ORIGIN=http://localhost:4173
 sha256sum --check console-source.tar.sha256 &&
   mkdir -p -- "${APP%/*}" && mkdir -- "$APP" &&
   tar -xf console-source.tar -C "$APP" &&
@@ -127,12 +127,15 @@ the same machine, complete owner setup and sign in. On subsequent starts use
 `make start` only. Stop the foreground server before switching installations.
 Use the existing Router CLI described below; no Kernel addon, descriptor, MI
 service or MI file is required. Router credentials come from Router's scoped
-observer administration, never from Console setup. The default origin is for
-Console alone; see the separate hostname rule below if configuring the optional
-Router administration link. Loopback HTTP requires a trusted host and is not
-confidential from untrusted local users or processes. No proxies, LAN exposure,
-remote clients or publication are covered; do not use `make preview` to run the
-installed app.
+observer administration, never from Console setup. In a shared browser profile,
+use different hostnames for Console and Router administration, even if the
+optional administration link is disabled. For example, use `localhost` for
+Console and `127.0.0.1` for Router administration when Router supports that
+address. Different ports do not isolate cookies. Keep both listeners on loopback
+and use each application's configured origin. Loopback HTTP requires a trusted
+host and is not confidential from untrusted local users or processes. No
+proxies, LAN exposure, remote clients or publication are covered; do not use
+`make preview` to run the installed app.
 
 ### Update and Rollback
 

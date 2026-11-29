@@ -62,10 +62,17 @@ const env = {
 let origin, processExit, child, browser, exposed;
 let mode = "ok";
 const calls = [];
+const adminReceivedCookie = [];
 const snapshotPath = "GET /observer/v1/snapshot";
 const replayPath = "POST /observer/v1/replay";
 const version = () => (mode === "unsupported" ? 2 : 1);
 const upstream = createServer((req, reply) => {
+  if (req.method === "GET" && req.url === "/admin") {
+    adminReceivedCookie.push(Boolean(req.headers.cookie));
+    return reply
+      .writeHead(200, { "content-type": "text/html" })
+      .end("<title>Synthetic Router administration</title>");
+  }
   const call = `${req.method} ${req.url}`;
   calls.push(call);
   req.resume();
@@ -217,6 +224,23 @@ async function request(
   return { text, cookie: response.headers.get("set-cookie") };
 }
 
+async function assertWrongHostDenied() {
+  await new Promise((resolve, reject) => {
+    get(
+      `${origin}/api/session`,
+      { headers: { host: "wrong.invalid" }, signal: AbortSignal.timeout(5000) },
+      (reply) => {
+        reply.resume();
+        if (reply.statusCode === 403) resolve();
+        else
+          reject(
+            new Error(`Unexpected Host accepted with HTTP ${reply.statusCode}`),
+          );
+      },
+    ).once("error", reject);
+  });
+}
+
 const readRouter = async (cookie) =>
   JSON.parse((await request("/api/router", 200, { cookie })).text);
 const refresh = async (cookie) =>
@@ -253,25 +277,12 @@ function schema(directory, writable = false) {
 try {
   const routerOrigin = await listen(upstream);
   const port = createServer();
-  origin = await listen(port);
+  origin = (await listen(port)).replace(loopback, "localhost");
   await new Promise((resolve) => port.close(resolve));
   cli(oldApp, state, ["server/bootstrap.ts", "issue"]);
   await start(oldApp, state);
   assert.equal((await request("/", 200)).text, index(oldApp));
-  await new Promise((resolve, reject) => {
-    get(
-      `${origin}/api/session`,
-      { headers: { host: "wrong.invalid" }, signal: AbortSignal.timeout(5000) },
-      (reply) => {
-        reply.resume();
-        if (reply.statusCode === 403) resolve();
-        else
-          reject(
-            new Error(`Unexpected Host accepted with HTTP ${reply.statusCode}`),
-          );
-      },
-    ).once("error", reject);
-  });
+  await assertWrongHostDenied();
   await request("/api/router", 401);
   await request("/api/login", 403, {
     method: "POST",
@@ -356,6 +367,7 @@ try {
 
   await start(newApp, state);
   assert.equal((await request("/", 200)).text, index(newApp));
+  await assertWrongHostDenied();
   assert.equal(
     JSON.parse((await request("/api/session", 200, { cookie: oldCookie })).text)
       .kernelSnapshotStatus,
@@ -381,6 +393,18 @@ try {
   await page.getByRole("button", { name: "Refresh Router" }).click();
   await page.getByText("Inspect Router observations").waitFor();
   assert.equal((await readRouter(newCookie)).status, "connected");
+  // Open Router directly in the same browser context, without the optional link.
+  assert.ok(
+    (await page.context().cookies(origin)).some(
+      ({ name }) => name === "console",
+    ),
+  );
+  assert.equal((await page.goto(`${routerOrigin}/admin`))?.status(), 200);
+  assert.deepEqual(
+    adminReceivedCookie,
+    [false],
+    "Router admin received a browser cookie",
+  );
   await browser.close();
   browser = undefined;
   for (const negative of ["unsupported", "denied", "redirect"]) {
