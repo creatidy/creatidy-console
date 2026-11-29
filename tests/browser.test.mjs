@@ -2077,6 +2077,21 @@ it.skipIf(!existsSync(chrome))(
         releaseJournal.resolve();
       }
       await page.getByText(/outcome unknown; do not retry blindly/).waitFor();
+      const historyRegion = page.getByRole("region", {
+        name: "Command history",
+        exact: true,
+      });
+      const historyCaveat = historyRegion.getByText(
+        "Command history is local evidence, not proof of current authority or effects.",
+        { exact: true },
+      );
+      expect(await historyCaveat.isVisible()).toBe(true);
+      expect(
+        await historyRegion
+          .getByRole("status")
+          .filter({ hasText: "Command history read." })
+          .count(),
+      ).toBe(1);
       expect(await hasFocus(journal)).toBe(true);
       expect(await journal.isEnabled()).toBe(true);
       const receiptControl = page.getByRole("button", {
@@ -2092,11 +2107,21 @@ it.skipIf(!existsSync(chrome))(
         await receiptControl.focus();
         await page.clock.fastForward(10000);
         await receiptControl.waitFor({ state: "detached" });
+        expect(await historyCaveat.count()).toBe(0);
       } finally {
         releaseHistoryCheck.resolve();
       }
       await receiptControl.waitFor();
       await page.unroute("**/api/kernel/session-check", holdHistoryCheck);
+      expect(await historyCaveat.isVisible()).toBe(true);
+      expect(
+        await historyRegion
+          .getByRole("status")
+          .filter({
+            hasText: /Command history read|Command history is local evidence/,
+          })
+          .count(),
+      ).toBe(0);
       expect(await hasFocus(receiptControl)).toBe(true);
       // Do not let an unrelated history check erase a newer command outcome.
       await reviewControl.press("Enter");

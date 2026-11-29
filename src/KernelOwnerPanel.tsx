@@ -941,9 +941,7 @@ function KernelApprovalPanel({
       setHistory(commands);
       setHistoryVisible(true);
       setHistoryMessage(
-        commands.length === 0
-          ? emptyHistoryMessage
-          : "Command history is local evidence, not proof of current authority or effects.",
+        commands.length === 0 ? emptyHistoryMessage : "Command history read.",
       );
     } catch {
       if (current === generation.current)
@@ -1159,6 +1157,12 @@ function KernelApprovalPanel({
           historyMessage !== emptyHistoryMessage && (
             <p>{emptyHistoryMessage}</p>
           )}
+        {history && historyVisible && history.length > 0 && (
+          <p>
+            Command history is local evidence, not proof of current authority or
+            effects.
+          </p>
+        )}
         {history && historyVisible && history.length > 0 && (
           <ul>
             {history.map((entry) => (
