@@ -932,7 +932,7 @@ it.skipIf(!existsSync(chrome))(
         status: "owner_decision_needed",
         applicability: "pending",
         attempt: "Attempt A",
-        decisionId: "exact-decision",
+        decisionId: "rejection:Attempt A",
       };
       const snapshotHandler = async (route) => {
         const isSecondTab = route.request().frame().page() === secondTabRead;
@@ -1130,7 +1130,7 @@ it.skipIf(!existsSync(chrome))(
       expect(await pendingDetails.getByRole("listitem").count()).toBe(3);
       expect(
         await pendingDetails
-          .getByText('"exact-decision"', { exact: true })
+          .getByText('"rejection:Attempt A"', { exact: true })
           .count(),
       ).toBe(1);
       expect(await pendingDetails.innerText()).not.toMatch(
@@ -1140,7 +1140,7 @@ it.skipIf(!existsSync(chrome))(
         "Review outcome unknown",
       );
       const pendingLink = pendingDetails.getByRole("link", {
-        name: '"exact-decision"',
+        name: '"rejection:Attempt A"',
         exact: true,
       });
       for (const moveFocus of [false, true]) {
@@ -1183,7 +1183,7 @@ it.skipIf(!existsSync(chrome))(
       await page.getByText(/Kernel progress has a recorded gap/).waitFor();
       await pendingSummary.press("Enter");
       const exactLink = pendingDetails.getByRole("link", {
-        name: '"exact-decision"',
+        name: '"rejection:Attempt A"',
         exact: true,
       });
       await exactLink.press("Enter");
@@ -1197,7 +1197,7 @@ it.skipIf(!existsSync(chrome))(
       expect(await lineageDetails.evaluate((node) => node.open)).toBe(true);
       expect(
         await page.evaluate(() => document.activeElement.textContent),
-      ).toContain('"exact-decision"');
+      ).toContain('"rejection:Attempt A"');
       const targetId = await page.evaluate(() => document.activeElement.id);
       for (const moveFocus of [false, true]) {
         const started = Promise.withResolvers();
@@ -1229,7 +1229,7 @@ it.skipIf(!existsSync(chrome))(
         ).toBe(true);
       }
       await lineageDetails
-        .getByText('"exact-decision"', { exact: true })
+        .getByText('"rejection:Attempt A"', { exact: true })
         .first()
         .waitFor();
       await page.setViewportSize({ width: 320, height: 640 });
@@ -1247,7 +1247,7 @@ it.skipIf(!existsSync(chrome))(
       const linkedUnit = page
         .getByRole("listitem")
         .filter({ hasText: /^Work unit / });
-      expect(await linkedUnit.textContent()).toContain("exact-decision");
+      expect(await linkedUnit.textContent()).toContain("rejection:Attempt A");
       expect(await linkedUnit.textContent()).toContain("satisfaction-id");
       await linkedUnit
         .getByText("The active attempt record is unavailable in this sample.")
@@ -1268,10 +1268,10 @@ it.skipIf(!existsSync(chrome))(
         await id(1).evaluate((node) => getComputedStyle(node).whiteSpace),
       ).toBe("break-spaces");
       expect(await linkedAttempts.nth(0).textContent()).toContain(
-        '"exact-decision"',
+        '"rejection:Attempt A"',
       );
       expect(await linkedAttempts.nth(1).textContent()).not.toContain(
-        '"exact-decision"',
+        '"rejection:Attempt A"',
       );
       expect(await linkedAttempts.nth(0).textContent()).not.toContain(
         '"distinct-invisible-id-decision"',
@@ -1301,7 +1301,10 @@ it.skipIf(!existsSync(chrome))(
         .getByText('"unmatched-decision"', { exact: true })
         .waitFor();
       for (const [decisionId, classification] of [
-        ["exact-decision", "owner_decision_needed (applicability: pending)"],
+        [
+          "rejection:Attempt A",
+          "owner_decision_needed (applicability: pending)",
+        ],
         [
           "historical-decision",
           "owner_decision_needed (applicability: historical)",
@@ -1607,7 +1610,7 @@ it.skipIf(!existsSync(chrome))(
           await secondRead.click();
           await secondSummary.press("Enter");
           const secondLinks = secondSummary.locator("..").getByRole("link", {
-            name: '"exact-decision"',
+            name: '"rejection:Attempt A"',
             exact: true,
           });
           expect(

@@ -233,6 +233,20 @@ export default function KernelLineage({
     unreadable = 0;
   const pending: { record: KernelDecision; target: string }[] = [];
   const exactPending = new Set<string>();
+  const reviewRejections = new Map<string, Set<string>>();
+  for (const row of snapshot.decisions) {
+    if (
+      row?.source !== "product-review" ||
+      row.applicability !== "pending" ||
+      !row.attempt ||
+      row.decisionId !== `rejection:${row.attempt}` ||
+      !row.status
+    )
+      continue;
+    const statuses = reviewRejections.get(row.decisionId) ?? new Set<string>();
+    statuses.add(row.status);
+    reviewRejections.set(row.decisionId, statuses);
+  }
   let readableIndex = -1;
   for (const row of snapshot.decisions) {
     if (row !== null) readableIndex++;
@@ -246,12 +260,23 @@ export default function KernelLineage({
       row.status &&
       decisionRequired.has(row.status)
     ) {
-      // A served command key alone does not bind an exact subject.
+      const isReport = row.source === "served-command";
+      const rejection =
+        isReport && row.decisionId === `rejection:${row.attempt}`
+          ? reviewRejections.get(row.decisionId)
+          : undefined;
+      // The report may say rejected for a retained changes-requested review.
+      // Keep the review row as evidence; never infer this alias in its absence.
+      if (
+        row.status === "rejected" &&
+        rejection?.has("changes_requested") &&
+        !rejection.has("rejected")
+      )
+        continue;
       const key = JSON.stringify([
-        row.status === "review_unknown" && row.source === "served-command"
+        row.status === "review_unknown" && isReport
           ? "product-review-operation"
-          : row.status === "owner_decision_needed" &&
-              row.source === "served-command"
+          : rejection?.has(row.status)
             ? "product-review"
             : row.source,
         row.attempt,

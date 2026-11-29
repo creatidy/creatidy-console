@@ -19,6 +19,35 @@ it.each<[string, Snapshot["decisions"], string]>([
     [{ ...decision, applicability: "pending" }],
     "No identified pending decisions in this sample.",
   ],
+  ...(["comment", "invalid", "rejected", "changes_requested"] as const).map(
+    (status): [string, Snapshot["decisions"], string] => [
+      `paired ${status}`,
+      [
+        {
+          ...decision,
+          attempt: "a",
+          decisionId: "rejection:a",
+          applicability: "pending",
+          status: status === "changes_requested" ? "rejected" : status,
+        },
+        {
+          source: "product-review",
+          attempt: "a",
+          decisionId: "rejection:a",
+          applicability: "pending",
+          status,
+        },
+        {
+          ...decision,
+          attempt: "b",
+          decisionId: "rejection:b",
+          applicability: "pending",
+          status: "rejected",
+        },
+      ],
+      "Other pending decision records: 2.",
+    ],
+  ),
   [
     "historical",
     [{ ...decision, applicability: "historical" }],
@@ -60,10 +89,18 @@ it.each<[string, Snapshot["decisions"], string]>([
     expect(summary).toContain(expected);
     expect(
       summary.match(
-        /Pending owner-decision records:|Historical decision records:|Readable decision records with unknown applicability:|Unreadable decision records:|No decision records in this sample\./g,
+        /Pending owner-decision records:|Other pending decision records:|Historical decision records:|Readable decision records with unknown applicability:|Unreadable decision records:|No decision records in this sample\./g,
       ),
     ).toEqual(
       _kind === "unbound pending" ? null : [expected.replace(/ \d+\.$/, "")],
     );
+    if (_kind === "paired changes_requested") {
+      const html = renderToStaticMarkup(
+        <KernelLineage snapshot={snapshot} visible />,
+      );
+      expect(html).toContain('href="#kernel-decision-1"');
+      expect(html).not.toContain('href="#kernel-decision-0"');
+      expect(html).toContain('id="kernel-decision-0"');
+    }
   },
 );
