@@ -235,7 +235,10 @@ export default function KernelLineage({
         const key = JSON.stringify([
           row.status === "review_unknown" && row.source === "served-command"
             ? "product-review-operation"
-            : row.source,
+            : row.status === "owner_decision_needed" &&
+                row.source === "served-command"
+              ? "product-review"
+              : row.source,
           row.attempt,
           row.decisionId,
           row.status,
@@ -314,6 +317,8 @@ export default function KernelLineage({
                   </strong>
                   {". Decision "}
                   <a
+                    id={`attention-${target}`}
+                    data-kernel-decision={`attention-${target}`}
                     href={`#${target}`}
                     onClick={(event) => {
                       const destination = document.getElementById(target);

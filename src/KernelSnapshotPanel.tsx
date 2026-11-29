@@ -117,8 +117,6 @@ export default function KernelSnapshotPanel({
           generation: current,
         };
       }
-      const attention = focused?.closest("[data-kernel-attention]");
-      attention?.querySelector("summary")?.focus();
       setVisible(false);
       const unconfirmed = () => {
         if (hasSnapshot.current) setMessage(hiddenMessage);

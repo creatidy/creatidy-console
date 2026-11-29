@@ -908,6 +908,7 @@ it.skipIf(!existsSync(chrome))(
         '<img src=x onerror="window.ownerInjected=1">' + "x".repeat(2048);
       let snapshotReads = 0;
       let secondTabRead;
+      let secondSnapshotReads = 0;
       const visitedPages = [];
       let busyLaterPage = true;
       let holdLaterPage = true;
@@ -936,6 +937,7 @@ it.skipIf(!existsSync(chrome))(
       const snapshotHandler = async (route) => {
         const isSecondTab = route.request().frame().page() === secondTabRead;
         if (!isSecondTab) snapshotReads++;
+        else secondSnapshotReads++;
         const pageNumber = route.request().postDataJSON()?.page ?? 0;
         if (!isSecondTab) visitedPages.push(pageNumber);
         if (snapshotStatus !== "ready")
@@ -992,6 +994,11 @@ it.skipIf(!existsSync(chrome))(
                   decisionId: "changes-requested",
                 },
                 pendingDecision,
+                {
+                  ...pendingDecision,
+                  source: "served-command",
+                  commandId: "paired-report",
+                },
                 ...(isSecondTab
                   ? [
                       { ...pendingDecision, status: "changes_requested" },
@@ -1123,28 +1130,33 @@ it.skipIf(!existsSync(chrome))(
         name: '"exact-decision"',
         exact: true,
       });
-      const attentionCheckStarted = Promise.withResolvers();
-      const releaseAttentionCheck = Promise.withResolvers();
-      await page.route(
-        sessionCheckPath,
-        async (route) => {
-          attentionCheckStarted.resolve();
-          await releaseAttentionCheck.promise;
-          await route.fallback();
-        },
-        { times: 1 },
-      );
-      await pendingLink.focus();
-      await page.clock.fastForward(10000);
-      try {
-        await attentionCheckStarted.promise;
-        await pendingLink.waitFor({ state: "detached" });
-        expect(await hasFocus(pendingSummary)).toBe(true);
-      } finally {
-        releaseAttentionCheck.resolve();
+      for (const moveFocus of [false, true]) {
+        const started = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        await page.route(
+          sessionCheckPath,
+          async (route) => {
+            started.resolve();
+            await release.promise;
+            await route.fallback();
+          },
+          { times: 1 },
+        );
+        await pendingLink.focus();
+        await page.clock.fastForward(10000);
+        try {
+          await started.promise;
+          await pendingLink.waitFor({ state: "detached" });
+          expect(await hasFocus(pendingSummary)).toBe(true);
+          if (moveFocus) await initialRead.focus();
+        } finally {
+          release.resolve();
+        }
+        await pendingLink.waitFor();
+        expect(await hasFocus(moveFocus ? initialRead : pendingLink)).toBe(
+          true,
+        );
       }
-      await pendingLink.waitFor();
-      expect(await hasFocus(pendingSummary)).toBe(true);
       expect(snapshotReads).toBe(1);
       await pendingSummary.press("Enter");
       const mixed = await attention.innerText();
@@ -1260,7 +1272,11 @@ it.skipIf(!existsSync(chrome))(
         expect(await row.textContent()).toContain(
           'Recorded command key: "shared-command-key"',
         );
-        await row.getByText(/Exact command correlation unavailable/).waitFor();
+        await row
+          .getByText(
+            /Recorded command key: "shared-command-key".*Exact command correlation unavailable/,
+          )
+          .waitFor();
       }
       await lineageDetails
         .getByText('"unmatched-decision"', { exact: true })
@@ -1455,6 +1471,10 @@ it.skipIf(!existsSync(chrome))(
         await page.getByText("work_units: 25 total; 24 sampled").count(),
       ).toBe(1);
       const readsBeforeClosure = snapshotReads;
+      await verifyIndependentTab();
+      await initialRead.press("Enter");
+      await pendingSummary.waitFor();
+      const readsAfterTab = snapshotReads;
       for (const [index, failReturn, moveFocus] of [
         [0, false, false],
         [1, true, false],
@@ -1496,7 +1516,7 @@ it.skipIf(!existsSync(chrome))(
             .poll(() => hasFocus(initialRead), { timeout: 2000 })
             .toBe(true);
         }
-        expect(snapshotReads).toBe(readsBeforeClosure + index);
+        expect(snapshotReads).toBe(readsAfterTab + index);
         await initialRead.press("Enter");
         await lineage.waitFor();
         expect(
@@ -1512,13 +1532,13 @@ it.skipIf(!existsSync(chrome))(
       );
       await unavailable.waitFor({ timeout: 3000 });
       expect(await page.getByText("Sampled work units").count()).toBe(0);
-      expect(snapshotReads).toBe(readsBeforeClosure + 3);
+      expect(snapshotReads).toBe(readsAfterTab + 3);
       expect(
         await hasFocus(page.getByRole("button", { name: "Read snapshot" })),
       ).toBe(true);
       await page.getByRole("button", { name: "Read snapshot" }).click();
       await unavailable.waitFor();
-      expect(snapshotReads).toBe(readsBeforeClosure + 4);
+      expect(snapshotReads).toBe(readsAfterTab + 4);
       await switchVisibility("hidden");
       await switchVisibility("visible");
       expect(await unavailable.isVisible()).toBe(true);
@@ -1544,55 +1564,60 @@ it.skipIf(!existsSync(chrome))(
       ).toBe(0);
       await page.unroute(sessionCheckPath);
       await page.unroute("**/api/kernel/snapshot");
-      secondTabRead = await context.newPage();
-      try {
-        await secondTabRead.route(sessionCheckPath, (route) =>
-          route.fulfill({
-            json: { authenticated: true, snapshotStatus: "ready" },
-          }),
-        );
-        await secondTabRead.route("**/api/kernel/snapshot", snapshotHandler);
-        await secondTabRead.goto(origin);
-        const secondRead = secondTabRead.getByRole("button", {
-          name: "Read snapshot",
-        });
-        await secondRead.waitFor();
-        const secondSummary = secondTabRead.getByText(
-          "Review pending decisions in this sample",
-          { exact: true },
-        );
-        expect(await secondSummary.count()).toBe(0);
-        snapshotStatus = "ready";
-        await secondRead.click();
-        await secondSummary.press("Enter");
-        const secondLinks = secondSummary.locator("..").getByRole("link", {
-          name: '"exact-decision"',
-          exact: true,
-        });
-        expect(
+      async function verifyIndependentTab() {
+        secondTabRead = await context.newPage();
+        try {
+          await secondTabRead.route(sessionCheckPath, (route) =>
+            route.fulfill({
+              json: { authenticated: true, snapshotStatus: "ready" },
+            }),
+          );
+          await secondTabRead.route("**/api/kernel/snapshot", snapshotHandler);
+          await secondTabRead.goto(origin);
+          const secondRead = secondTabRead.getByRole("button", {
+            name: "Read snapshot",
+          });
+          await secondRead.waitFor();
+          const secondSummary = secondTabRead.getByText(
+            "Review pending decisions in this sample",
+            { exact: true },
+          );
+          expect(await secondSummary.count()).toBe(0);
+          expect(secondSnapshotReads).toBe(0);
+          snapshotStatus = "ready";
+          await secondRead.click();
+          await secondSummary.press("Enter");
+          const secondLinks = secondSummary.locator("..").getByRole("link", {
+            name: '"exact-decision"',
+            exact: true,
+          });
+          expect(
+            await secondSummary
+              .locator("..")
+              .getByRole("link", { name: '"unmatched-decision"' })
+              .count(),
+          ).toBe(1);
+          expect(await secondLinks.count()).toBe(2);
+          expect(await secondLinks.first().locator("..").innerText()).toContain(
+            "Owner decision needed",
+          );
+          expect(await secondLinks.last().locator("..").innerText()).toContain(
+            "Changes requested",
+          );
           await secondSummary
             .locator("..")
-            .getByRole("link", { name: '"unmatched-decision"' })
-            .count(),
-        ).toBe(1);
-        expect(await secondLinks.count()).toBe(2);
-        expect(await secondLinks.first().locator("..").innerText()).toContain(
-          "Owner decision needed",
-        );
-        expect(await secondLinks.last().locator("..").innerText()).toContain(
-          "Changes requested",
-        );
-        await secondSummary
-          .locator("..")
-          .getByRole("link", { name: '"bound-decision"' })
-          .press("Enter");
-        expect(
-          await secondTabRead.evaluate(
-            () => document.activeElement.textContent,
-          ),
-        ).toContain('"bound-command"');
-      } finally {
-        await secondTabRead.close();
+            .getByRole("link", { name: '"bound-decision"' })
+            .press("Enter");
+          expect(
+            await secondTabRead.evaluate(
+              () => document.activeElement.textContent,
+            ),
+          ).toContain('"bound-command"');
+          expect(secondSnapshotReads).toBe(1);
+          expect(snapshotReads).toBe(readsBeforeClosure);
+        } finally {
+          await secondTabRead.close();
+        }
       }
       await page
         .getByLabel("Owner password", { exact: true })

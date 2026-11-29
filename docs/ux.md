@@ -123,8 +123,8 @@ performance promises.
 The local Kernel attention disclosure shows identified pending decisions from
 the currently visible, explicitly requested snapshot window. Identical
 source/attempt/decision/condition records in that window count once. The served
-command and review operation records for the same unknown review share its
-producer-provided identity and count once as well; different conditions and
+command and review records for the same unknown review or owner decision share
+the producer-provided identity and count once as well; different conditions and
 subjects are not merged. Unbound records remain counted without inventing
 identities. Historical, unknown, omitted and incomplete evidence remain
 distinguishable, and the raw lineage retains the original sample. Closing the
