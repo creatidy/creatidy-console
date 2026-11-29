@@ -71,7 +71,9 @@ const upstream = createServer((req, reply) => {
     adminReceivedCookie.push(Boolean(req.headers.cookie));
     return reply
       .writeHead(200, { "content-type": "text/html" })
-      .end("<title>Synthetic Router administration</title>");
+      .end(
+        '<title>Synthetic Router administration</title><link rel="icon" href="data:,">',
+      );
   }
   const call = `${req.method} ${req.url}`;
   calls.push(call);
