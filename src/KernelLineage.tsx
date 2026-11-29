@@ -208,6 +208,16 @@ function LineageRecords({ snapshot }: { snapshot: Snapshot }) {
   );
 }
 
+// Decision-required statuses of the Kernel local owner snapshot contract.
+const decisionRequired = new Set([
+  "owner_decision_needed",
+  "comment",
+  "invalid",
+  "rejected",
+  "review_unknown",
+  "changes_requested",
+]);
+
 export default function KernelLineage({
   snapshot,
   visible,
@@ -229,27 +239,31 @@ export default function KernelLineage({
     if (row === null) unreadable++;
     else if (row.applicability === "unknown") unknown++;
     else if (row.applicability === "historical") historical++;
-    else if (row.applicability === "pending") {
+    else if (
+      row.applicability === "pending" &&
+      row.attempt &&
+      row.decisionId &&
+      row.status &&
+      decisionRequired.has(row.status)
+    ) {
       // A served command key alone does not bind an exact subject.
-      if (row.attempt && row.decisionId) {
-        const key = JSON.stringify([
-          row.status === "review_unknown" && row.source === "served-command"
-            ? "product-review-operation"
-            : row.status === "owner_decision_needed" &&
-                row.source === "served-command"
-              ? "product-review"
-              : row.source,
-          row.attempt,
-          row.decisionId,
-          row.status,
-        ]);
-        if (exactPending.has(key)) continue;
-        exactPending.add(key);
-        pending.push({
-          record: row,
-          target: `kernel-decision-${readableIndex}`,
-        });
-      }
+      const key = JSON.stringify([
+        row.status === "review_unknown" && row.source === "served-command"
+          ? "product-review-operation"
+          : row.status === "owner_decision_needed" &&
+              row.source === "served-command"
+            ? "product-review"
+            : row.source,
+        row.attempt,
+        row.decisionId,
+        row.status,
+      ]);
+      if (exactPending.has(key)) continue;
+      exactPending.add(key);
+      pending.push({
+        record: row,
+        target: `kernel-decision-${readableIndex}`,
+      });
       if (row.status === "owner_decision_needed") ownerDecisions++;
       else if (row.status === "review_unknown") uncertainReviews++;
       else otherPending++;
@@ -273,6 +287,9 @@ export default function KernelLineage({
             <strong>Attention in this sample:</strong>{" "}
             {snapshot.decisions.length === 0 &&
               "No decision records in this sample. "}
+            {snapshot.decisions.length > 0 &&
+              pending.length === 0 &&
+              "No identified pending decisions in this sample. "}
             {ownerDecisions > 0 &&
               `Pending owner-decision records: ${ownerDecisions}. `}
             {uncertainReviews > 0 &&

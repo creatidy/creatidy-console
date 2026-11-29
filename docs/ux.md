@@ -125,14 +125,14 @@ the currently visible, explicitly requested snapshot window. Identical
 source/attempt/decision/condition records in that window count once. The served
 command and review records for the same unknown review or owner decision share
 the producer-provided identity and count once as well; different conditions and
-subjects are not merged. Unbound records remain counted without inventing
-identities. Historical, unknown, omitted and incomplete evidence remain
-distinguishable, and the raw lineage retains the original sample. Closing the
-disclosure does not acknowledge anything. Each tab reconstructs its view with an
-explicit read after refresh, restart or lost visibility; there is no
-notification queue, durable preference, migration, cross-tab suppression or
-background delivery. Unconfirmed or revoked access hides the sample under the
-existing session gate.
+subjects are not merged. Unbound records and outcomes that are not decisions
+requiring attention remain available in raw lineage, not in the pending counts.
+Historical, unknown, omitted and incomplete evidence remain distinguishable, and
+the raw lineage retains the original sample. Closing the disclosure does not
+acknowledge anything. Each tab reconstructs its view with an explicit read after
+refresh, restart or lost visibility; there is no notification queue, durable
+preference, migration, cross-tab suppression or background delivery. Unconfirmed
+or revoked access hides the sample under the existing session gate.
 
 ### Acceptance for Delivered Views
 

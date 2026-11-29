@@ -11,8 +11,13 @@ const decision = {
 it.each<[string, Snapshot["decisions"], string]>([
   [
     "pending",
-    [{ ...decision, applicability: "pending" }],
+    [{ ...decision, attempt: "a", decisionId: "d", applicability: "pending" }],
     "Pending owner-decision records: 1.",
+  ],
+  [
+    "unbound pending",
+    [{ ...decision, applicability: "pending" }],
+    "No identified pending decisions in this sample.",
   ],
   [
     "historical",
@@ -57,6 +62,8 @@ it.each<[string, Snapshot["decisions"], string]>([
       summary.match(
         /Pending owner-decision records:|Historical decision records:|Readable decision records with unknown applicability:|Unreadable decision records:|No decision records in this sample\./g,
       ),
-    ).toHaveLength(1);
+    ).toEqual(
+      _kind === "unbound pending" ? null : [expected.replace(/ \d+\.$/, "")],
+    );
   },
 );

@@ -996,6 +996,19 @@ it.skipIf(!existsSync(chrome))(
                 pendingDecision,
                 {
                   ...pendingDecision,
+                  decisionId: "non-decision-report",
+                  status: "accepted",
+                  source: "served-command",
+                },
+                {
+                  source: "served-command",
+                  status: "owner_decision_needed",
+                  applicability: "pending",
+                  attempt: "Attempt A",
+                  commandId: "unbound-pending-report",
+                },
+                {
+                  ...pendingDecision,
                   source: "served-command",
                   commandId: "paired-report",
                 },
@@ -1121,7 +1134,7 @@ it.skipIf(!existsSync(chrome))(
           .count(),
       ).toBe(1);
       expect(await pendingDetails.innerText()).not.toMatch(
-        /historical-decision|unmatched-owner-decision|shared-command-key/,
+        /historical-decision|unmatched-owner-decision|shared-command-key|non-decision-report|unbound-pending-report/,
       );
       expect(await pendingDetails.innerText()).toContain(
         "Review outcome unknown",
@@ -1175,6 +1188,12 @@ it.skipIf(!existsSync(chrome))(
       });
       await exactLink.press("Enter");
       const lineageDetails = lineage.locator("..");
+      await lineageDetails
+        .getByText('"non-decision-report"', { exact: true })
+        .waitFor();
+      await lineageDetails
+        .getByText(/Recorded command key: "unbound-pending-report"/)
+        .waitFor();
       expect(await lineageDetails.evaluate((node) => node.open)).toBe(true);
       expect(
         await page.evaluate(() => document.activeElement.textContent),
