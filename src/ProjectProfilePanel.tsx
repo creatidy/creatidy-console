@@ -26,11 +26,27 @@ export default function ProjectProfilePanel({
   const editor = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    function hide() {
-      if (document.visibilityState !== "visible") setOpen(false);
+    let restoreFocus = false;
+    function onVisibilityChange() {
+      if (document.visibilityState !== "visible") {
+        restoreFocus ||=
+          editor.current?.contains(document.activeElement) ?? false;
+        setOpen(false);
+      } else {
+        if (restoreFocus && document.activeElement === document.body)
+          toggle.current?.focus();
+        restoreFocus = false;
+      }
     }
-    document.addEventListener("visibilitychange", hide);
-    return () => document.removeEventListener("visibilitychange", hide);
+    function onFocusIn() {
+      restoreFocus = false;
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      document.removeEventListener("focusin", onFocusIn);
+    };
   }, []);
 
   return (

@@ -316,10 +316,16 @@ it.skipIf(!existsSync(chrome))(
         .getByRole("button", { name: "Save project profile" })
         .press("Enter");
       await page.getByText("Project profile saved.", { exact: true }).waitFor();
+      await model.focus();
       await switchVisibility("hidden");
       await project.waitFor({ state: "detached" });
       await switchVisibility("visible");
       expect(await project.count()).toBe(0);
+      expect(
+        await hasFocus(
+          page.getByRole("button", { name: "Open project profile" }),
+        ),
+      ).toBe(true);
       await page
         .getByRole("button", { name: "Open project profile" })
         .press("Enter");
