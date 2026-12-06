@@ -13,23 +13,21 @@ const unconfirmedSave =
 
 export default function ProjectProfilePanel({
   expired,
+  saveUnconfirmed,
+  onSaveUnconfirmed,
 }: {
   expired: () => void;
+  saveUnconfirmed: boolean;
+  onSaveUnconfirmed: (value: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [closureNotice, setClosureNotice] = useState("");
   const toggle = useRef<HTMLButtonElement>(null);
   const editor = useRef<HTMLDivElement>(null);
-  const unconfirmed = useRef(false);
-
-  const dismiss = useEffectEvent(() => {
-    if (unconfirmed.current) setClosureNotice(unconfirmedSave);
-    setOpen(false);
-  });
 
   useEffect(() => {
     function hide() {
-      if (document.visibilityState !== "visible") dismiss();
+      if (document.visibilityState !== "visible") setOpen(false);
     }
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
@@ -49,26 +47,20 @@ export default function ProjectProfilePanel({
         type="button"
         aria-expanded={open}
         onClick={() => {
-          if (open) {
-            if (unconfirmed.current) setClosureNotice(unconfirmedSave);
-            setOpen(false);
-          } else {
-            unconfirmed.current = false;
-            setClosureNotice("");
-            setOpen(true);
-          }
+          setClosureNotice("");
+          setOpen(!open);
         }}
       >
         {open ? "Close project profile" : "Open project profile"}
       </button>
-      <p role="status">{closureNotice}</p>
+      <p role="status">
+        {closureNotice || (!open && saveUnconfirmed ? unconfirmedSave : "")}
+      </p>
       {open && (
         <div ref={editor}>
           <ProfileEditor
             expired={expired}
-            saveUnconfirmed={(value) => {
-              unconfirmed.current = value;
-            }}
+            saveUnconfirmed={onSaveUnconfirmed}
             close={(notice) => {
               if (editor.current?.contains(document.activeElement))
                 toggle.current?.focus();
@@ -100,6 +92,7 @@ function ProfileEditor({
   const needsReload = useRef(false);
   const onExpired = useEffectEvent(expired);
   const onCheckFailed = useEffectEvent(close);
+  const onProfileRead = useEffectEvent(() => saveUnconfirmed(false));
 
   useEffect(() => {
     const lifetime = new AbortController();
@@ -129,6 +122,7 @@ function ProfileEditor({
           profile: ProjectProfile | null;
         };
         if (!current()) return;
+        onProfileRead();
         setProfile(result.profile);
         setNotice(
           result.profile
@@ -193,7 +187,10 @@ function ProfileEditor({
         }),
       });
       if (!current()) return;
-      if (response.status === 401) return expired();
+      if (response.status === 401) {
+        saveUnconfirmed(false);
+        return expired();
+      }
       if (response.status === 400) {
         saveUnconfirmed(false);
         setNotice("");

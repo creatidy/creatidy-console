@@ -328,47 +328,70 @@ it.skipIf(!existsSync(chrome))(
         .waitFor();
       expect(await repository.inputValue()).toBe("example/synthetic-project");
       expect(await model.inputValue()).toBe("sr-pin:synthetic/compact+v1");
-      const receiptReady = Promise.withResolvers();
-      const releaseReceipt = Promise.withResolvers();
-      const holdProfileReceipt = async (route) => {
+      async function interruptProfileSave(nextModel, interrupt) {
+        const receiptReady = Promise.withResolvers();
+        const releaseReceipt = Promise.withResolvers();
+        const holdProfileReceipt = async (route) => {
+          try {
+            const upstream = await route.fetch({ timeout: 4000 });
+            receiptReady.resolve(upstream.status());
+            await releaseReceipt.promise;
+            await route.fulfill({ response: upstream });
+          } catch (error) {
+            receiptReady.resolve(String(error));
+          }
+        };
+        await page.route("**/api/project-profile", holdProfileReceipt, {
+          times: 1,
+        });
         try {
-          const upstream = await route.fetch({ timeout: 4000 });
-          receiptReady.resolve(upstream.status());
-          await releaseReceipt.promise;
-          await route.fulfill({ response: upstream });
-        } catch (error) {
-          receiptReady.resolve(String(error));
+          await model.fill(nextModel);
+          await project
+            .getByRole("button", { name: "Save project profile" })
+            .press("Enter");
+          expect(await receiptReady.promise).toBe(200);
+          await interrupt();
+          await project.waitFor({ state: "detached" });
+          await page
+            .getByText(
+              "The save was not confirmed. Reopen the editor to check the saved profile before retrying.",
+              { exact: true },
+            )
+            .waitFor();
+        } finally {
+          releaseReceipt.resolve();
+          await page.unroute("**/api/project-profile", holdProfileReceipt);
         }
-      };
-      await page.route("**/api/project-profile", holdProfileReceipt, {
-        times: 1,
-      });
-      try {
-        await model.fill("sr-pin:synthetic/changed");
-        await project
-          .getByRole("button", { name: "Save project profile" })
+        await page
+          .getByRole("button", { name: "Open project profile" })
           .press("Enter");
-        expect(await receiptReady.promise).toBe(200);
+        await page
+          .getByText("Saved project profile loaded.", { exact: true })
+          .waitFor();
+        expect(await model.inputValue()).toBe(nextModel);
+      }
+      await interruptProfileSave("sr-pin:synthetic/hidden", async () => {
         await switchVisibility("hidden");
         await project.waitFor({ state: "detached" });
         await switchVisibility("visible");
-        await page
-          .getByText(
-            "The save was not confirmed. Reopen the editor to check the saved profile before retrying.",
-            { exact: true },
-          )
-          .waitFor();
+      });
+      const failLogout = (route) => route.fulfill({ status: 503 });
+      await page.route("**/api/logout", failLogout);
+      try {
+        await interruptProfileSave("sr-pin:synthetic/changed", async () => {
+          await page
+            .getByRole("button", { name: "Log out", exact: true })
+            .press("Enter");
+          await page
+            .getByText(
+              "Logout could not be confirmed. Check the server connection.",
+              { exact: true },
+            )
+            .waitFor();
+        });
       } finally {
-        releaseReceipt.resolve();
-        await page.unroute("**/api/project-profile", holdProfileReceipt);
+        await page.unroute("**/api/logout", failLogout);
       }
-      await page
-        .getByRole("button", { name: "Open project profile" })
-        .press("Enter");
-      await page
-        .getByText("Saved project profile loaded.", { exact: true })
-        .waitFor();
-      expect(await model.inputValue()).toBe("sr-pin:synthetic/changed");
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");
