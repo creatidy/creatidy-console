@@ -3133,8 +3133,13 @@ it.skipIf(!existsSync(chrome))(
       ).toBe(200);
       let upstreamMode = "connected";
       let calls = 0;
+      const upstreamRequests = [];
       const key = "synthetic-browser-observer-key";
       const adminRequests = [];
+      const adminNavigationRequests = [];
+      const unexpectedAdminNavigationRequests = [];
+      const faviconReceived = Promise.withResolvers();
+      let allowAdminNavigation = false;
       const position = {
         epoch: "a".repeat(32),
         sequence: 1,
@@ -3173,6 +3178,14 @@ it.skipIf(!existsSync(chrome))(
           heldRefresh = resolve;
         });
       upstream = createHttpServer((request, response) => {
+        const requestRecord = `${request.method} ${request.url}`;
+        upstreamRequests.push(requestRecord);
+        if (["/admin", "/admin/login", "/favicon.ico"].includes(request.url)) {
+          const requests = allowAdminNavigation
+            ? adminNavigationRequests
+            : unexpectedAdminNavigationRequests;
+          requests.push(requestRecord);
+        }
         if (request.url === "/admin") {
           adminRequests.push({
             method: request.method,
@@ -3187,6 +3200,11 @@ it.skipIf(!existsSync(chrome))(
           response
             .writeHead(200, { "content-type": "text/html" })
             .end("<h1>Synthetic Router sign-in required</h1>");
+          return;
+        }
+        if (request.url === "/favicon.ico") {
+          if (allowAdminNavigation) faviconReceived.resolve();
+          response.writeHead(204).end();
           return;
         }
         calls++;
@@ -3281,7 +3299,24 @@ it.skipIf(!existsSync(chrome))(
           return response;
         };
       });
-      await page.getByRole("button", { name: "Refresh Router" }).click();
+      const refreshButton = page.getByRole("button", {
+        name: "Refresh Router",
+      });
+      const tabStopCount = await page
+        .locator(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        )
+        .count();
+      let refreshFocused = false;
+      for (let tab = 0; tab < tabStopCount; tab++) {
+        await page.keyboard.press("Tab");
+        refreshFocused = await refreshButton.evaluate(
+          (element) => element === document.activeElement,
+        );
+        if (refreshFocused) break;
+      }
+      expect(refreshFocused).toBe(true);
+      await page.keyboard.press("Enter");
       const routerObservation = page.getByText("Inspect Router observations");
       const routerStatus = page
         .getByRole("region", { name: "Router observer" })
@@ -3294,6 +3329,7 @@ it.skipIf(!existsSync(chrome))(
         .waitFor();
       expect(await routerStatus.textContent()).not.toContain("History gap:");
       await routerObservation.waitFor();
+      expect(upstreamRequests).toEqual(["GET /observer/v1/snapshot"]);
       await page
         .getByText(
           "Resources reported stale at the last observation: 1 in the displayed sample.",
@@ -3358,17 +3394,36 @@ it.skipIf(!existsSync(chrome))(
       await page.unroute("**/api/router");
       // Use the browser's native navigation; neither Console nor observer
       // credentials may appear on the actual synthetic Router request.
-      const [routerTab] = await Promise.all([
-        context.waitForEvent("page"),
-        page.keyboard.press("Enter"),
-      ]);
-      await routerTab
-        .getByRole("heading", { name: "Synthetic Router sign-in required" })
-        .waitFor();
-      expect(
-        await routerTab.evaluate(() => [window.opener, document.referrer]),
-      ).toEqual([null, ""]);
-      await routerTab.close();
+      allowAdminNavigation = true;
+      const faviconTimeout = setTimeout(
+        () =>
+          faviconReceived.reject(
+            new Error("Timed out waiting for the synthetic Router favicon"),
+          ),
+        5000,
+      );
+      void faviconReceived.promise.catch(() => {});
+      let routerTab;
+      try {
+        [routerTab] = await Promise.all([
+          context.waitForEvent("page"),
+          page.keyboard.press("Enter"),
+        ]);
+        await routerTab
+          .getByRole("heading", { name: "Synthetic Router sign-in required" })
+          .waitFor();
+        expect(
+          await routerTab.evaluate(() => [window.opener, document.referrer]),
+        ).toEqual([null, ""]);
+        await faviconReceived.promise;
+      } finally {
+        clearTimeout(faviconTimeout);
+        allowAdminNavigation = false;
+        if (routerTab && !routerTab.isClosed()) await routerTab.close();
+      }
+      expect([...adminNavigationRequests].sort()).toEqual(
+        ["GET /admin", "GET /admin/login", "GET /favicon.ico"].sort(),
+      );
       expect(adminRequests).toEqual([
         {
           method: "GET",
@@ -4089,6 +4144,18 @@ it.skipIf(!existsSync(chrome))(
           fetch("/api/application").then((response) => response.status),
         ),
       ).toBe(401);
+      expect(unexpectedAdminNavigationRequests).toEqual([]);
+      expect(
+        upstreamRequests.every((request) =>
+          [
+            "GET /observer/v1/snapshot",
+            "POST /observer/v1/replay",
+            "GET /admin",
+            "GET /admin/login",
+            "GET /favicon.ico",
+          ].includes(request),
+        ),
+      ).toBe(true);
     } finally {
       await browser?.close();
       await stopServer();
