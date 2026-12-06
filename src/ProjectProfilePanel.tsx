@@ -8,6 +8,8 @@ import {
 import type { ProjectProfile } from "../server/project-profile";
 
 const endpoint = "/api/project-profile";
+const unconfirmedSave =
+  "The save was not confirmed. Reopen the editor to check the saved profile before retrying.";
 
 export default function ProjectProfilePanel({
   expired,
@@ -18,10 +20,16 @@ export default function ProjectProfilePanel({
   const [closureNotice, setClosureNotice] = useState("");
   const toggle = useRef<HTMLButtonElement>(null);
   const editor = useRef<HTMLDivElement>(null);
+  const unconfirmed = useRef(false);
+
+  const dismiss = useEffectEvent(() => {
+    if (unconfirmed.current) setClosureNotice(unconfirmedSave);
+    setOpen(false);
+  });
 
   useEffect(() => {
     function hide() {
-      if (document.visibilityState !== "visible") setOpen(false);
+      if (document.visibilityState !== "visible") dismiss();
     }
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
@@ -41,8 +49,14 @@ export default function ProjectProfilePanel({
         type="button"
         aria-expanded={open}
         onClick={() => {
-          setClosureNotice("");
-          setOpen(!open);
+          if (open) {
+            if (unconfirmed.current) setClosureNotice(unconfirmedSave);
+            setOpen(false);
+          } else {
+            unconfirmed.current = false;
+            setClosureNotice("");
+            setOpen(true);
+          }
         }}
       >
         {open ? "Close project profile" : "Open project profile"}
@@ -52,6 +66,9 @@ export default function ProjectProfilePanel({
         <div ref={editor}>
           <ProfileEditor
             expired={expired}
+            saveUnconfirmed={(value) => {
+              unconfirmed.current = value;
+            }}
             close={(notice) => {
               if (editor.current?.contains(document.activeElement))
                 toggle.current?.focus();
@@ -68,9 +85,11 @@ export default function ProjectProfilePanel({
 function ProfileEditor({
   expired,
   close,
+  saveUnconfirmed,
 }: {
   expired: () => void;
   close: (notice: string) => void;
+  saveUnconfirmed: (value: boolean) => void;
 }) {
   const [profile, setProfile] = useState<ProjectProfile | null>();
   const [notice, setNotice] = useState("Loading project profile.");
@@ -96,7 +115,7 @@ function ProfileEditor({
       lifetime.abort();
       onCheckFailed(
         saveInFlight.current || needsReload.current
-          ? "Session check failed. The save was not confirmed. Reopen the editor to check the saved profile before retrying."
+          ? `Session check failed. ${unconfirmedSave}`
           : "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
       );
     };
@@ -156,6 +175,7 @@ function ProfileEditor({
     const current = () =>
       !lifetime.signal.aborted && document.visibilityState === "visible";
     saveInFlight.current = true;
+    saveUnconfirmed(true);
     setSaving(true);
     setError("");
     setNotice("Saving project profile.");
@@ -175,6 +195,7 @@ function ProfileEditor({
       if (!current()) return;
       if (response.status === 401) return expired();
       if (response.status === 400) {
+        saveUnconfirmed(false);
         setNotice("");
         setError(
           "Use a repository in owner/name form and an exact Router model ID, not URLs or credentials.",
@@ -182,6 +203,7 @@ function ProfileEditor({
         return;
       }
       if (response.status === 409) {
+        saveUnconfirmed(false);
         needsReload.current = true;
         setNotice("");
         setError(
@@ -192,6 +214,7 @@ function ProfileEditor({
       if (!response.ok) throw new Error();
       const result = (await response.json()) as { profile: ProjectProfile };
       if (!current()) return;
+      saveUnconfirmed(false);
       setProfile(result.profile);
       setNotice("Project profile saved.");
     } catch {
