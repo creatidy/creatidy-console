@@ -13,12 +13,12 @@ const unconfirmedSave =
 
 export default function ProjectProfilePanel({
   expired,
-  saveUnconfirmed,
-  onSaveUnconfirmed,
+  pendingRevision,
+  setPendingRevision,
 }: {
   expired: () => void;
-  saveUnconfirmed: boolean;
-  onSaveUnconfirmed: (value: boolean) => void;
+  pendingRevision: string | null;
+  setPendingRevision: (revision: string | null) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [closureNotice, setClosureNotice] = useState("");
@@ -54,13 +54,15 @@ export default function ProjectProfilePanel({
         {open ? "Close project profile" : "Open project profile"}
       </button>
       <p role="status">
-        {closureNotice || (!open && saveUnconfirmed ? unconfirmedSave : "")}
+        {closureNotice ||
+          (!open && pendingRevision !== null ? unconfirmedSave : "")}
       </p>
       {open && (
         <div ref={editor}>
           <ProfileEditor
             expired={expired}
-            saveUnconfirmed={onSaveUnconfirmed}
+            pendingRevision={pendingRevision}
+            setPendingRevision={setPendingRevision}
             close={(notice) => {
               if (editor.current?.contains(document.activeElement))
                 toggle.current?.focus();
@@ -77,11 +79,13 @@ export default function ProjectProfilePanel({
 function ProfileEditor({
   expired,
   close,
-  saveUnconfirmed,
+  pendingRevision,
+  setPendingRevision,
 }: {
   expired: () => void;
   close: (notice: string) => void;
-  saveUnconfirmed: (value: boolean) => void;
+  pendingRevision: string | null;
+  setPendingRevision: (revision: string | null) => void;
 }) {
   const [profile, setProfile] = useState<ProjectProfile | null>();
   const [notice, setNotice] = useState("Loading project profile.");
@@ -92,7 +96,10 @@ function ProfileEditor({
   const needsReload = useRef(false);
   const onExpired = useEffectEvent(expired);
   const onCheckFailed = useEffectEvent(close);
-  const onProfileRead = useEffectEvent(() => saveUnconfirmed(false));
+  const onProfileRead = useEffectEvent((revision: string) => {
+    // A changed revision fences the earlier write; it is not its receipt.
+    if (pendingRevision !== revision) setPendingRevision(null);
+  });
 
   useEffect(() => {
     const lifetime = new AbortController();
@@ -122,7 +129,7 @@ function ProfileEditor({
           profile: ProjectProfile | null;
         };
         if (!current()) return;
-        onProfileRead();
+        onProfileRead(result.profile?.revision ?? "");
         setProfile(result.profile);
         setNotice(
           result.profile
@@ -169,7 +176,7 @@ function ProfileEditor({
     const current = () =>
       !lifetime.signal.aborted && document.visibilityState === "visible";
     saveInFlight.current = true;
-    saveUnconfirmed(true);
+    setPendingRevision(profile?.revision ?? "");
     setSaving(true);
     setError("");
     setNotice("Saving project profile.");
@@ -188,11 +195,11 @@ function ProfileEditor({
       });
       if (!current()) return;
       if (response.status === 401) {
-        saveUnconfirmed(false);
+        setPendingRevision(pendingRevision);
         return expired();
       }
       if (response.status === 400) {
-        saveUnconfirmed(false);
+        setPendingRevision(pendingRevision);
         setNotice("");
         setError(
           "Use a repository in owner/name form and an exact Router model ID, not URLs or credentials.",
@@ -200,7 +207,7 @@ function ProfileEditor({
         return;
       }
       if (response.status === 409) {
-        saveUnconfirmed(false);
+        setPendingRevision(null);
         needsReload.current = true;
         setNotice("");
         setError(
@@ -211,7 +218,7 @@ function ProfileEditor({
       if (!response.ok) throw new Error();
       const result = (await response.json()) as { profile: ProjectProfile };
       if (!current()) return;
-      saveUnconfirmed(false);
+      setPendingRevision(null);
       setProfile(result.profile);
       setNotice("Project profile saved.");
     } catch {
@@ -230,6 +237,15 @@ function ProfileEditor({
   return (
     <>
       <p role="status">{notice}</p>
+      {profile !== undefined &&
+        !saving &&
+        pendingRevision !== null &&
+        !error && (
+          <p role="status">
+            The earlier save is still unconfirmed. This is the profile currently
+            stored. Reopen the editor to check again.
+          </p>
+        )}
       <p role="alert">{error}</p>
       {profile !== undefined && (
         <form

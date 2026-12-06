@@ -17,7 +17,9 @@ request conflicts rather than returning a historical receipt. Invalid input is
 rejected, and a denied session or topology cannot read or write. If a response
 is lost or the session cannot be checked, reopen the editor and read the current
 profile before deciding whether to save again. A timeout does not establish that
-the write failed. The profile persists across restarts in Console's private
+the write failed. An unchanged revision leaves the earlier outcome unresolved; a
+changed revision prevents that earlier request from writing later but does not
+identify which request committed. The profile persists in Console's private
 state and is included in its ordinary state backup.
 
 The profile contains no credential fields, network destinations, producer

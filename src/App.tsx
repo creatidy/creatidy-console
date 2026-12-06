@@ -27,7 +27,9 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState("");
   const [pending, setPending] = useState(false);
   const [checking, setChecking] = useState(true);
-  const [projectSaveUnconfirmed, setProjectSaveUnconfirmed] = useState(false);
+  const [projectSaveRevision, setProjectSaveRevision] = useState<string | null>(
+    null,
+  );
   const channel = useRef<BroadcastChannel | null>(null);
   const generation = useRef(0);
   const invalidatedGeneration = useRef<number>(-1);
@@ -322,8 +324,8 @@ export default function App() {
               <KernelOwnerPanel expired={() => invalidate(true)} />
               <ProjectProfilePanel
                 expired={() => invalidate(true)}
-                saveUnconfirmed={projectSaveUnconfirmed}
-                onSaveUnconfirmed={setProjectSaveUnconfirmed}
+                pendingRevision={projectSaveRevision}
+                setPendingRevision={setProjectSaveRevision}
               />
             </>
           )}

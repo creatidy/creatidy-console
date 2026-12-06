@@ -392,6 +392,59 @@ it.skipIf(!existsSync(chrome))(
       } finally {
         await page.unroute("**/api/logout", failLogout);
       }
+      const requestHeld = Promise.withResolvers();
+      const forwardSave = Promise.withResolvers();
+      const lateReceipt = Promise.withResolvers();
+      const holdProfileRequest = async (route) => {
+        requestHeld.resolve();
+        await forwardSave.promise;
+        try {
+          const upstream = await route.fetch({ timeout: 4000 });
+          lateReceipt.resolve(upstream.status());
+          await route.fulfill({ response: upstream });
+        } catch (error) {
+          lateReceipt.resolve(String(error));
+        }
+      };
+      await page.route("**/api/project-profile", holdProfileRequest, {
+        times: 1,
+      });
+      const openProfile = page.getByRole("button", {
+        name: "Open project profile",
+      });
+      const closeProfile = page.getByRole("button", {
+        name: "Close project profile",
+      });
+      try {
+        await model.fill("sr-pin:synthetic/late");
+        await project
+          .getByRole("button", { name: "Save project profile" })
+          .press("Enter");
+        await requestHeld.promise;
+        await closeProfile.press("Enter");
+        await openProfile.press("Enter");
+        await page
+          .getByText(
+            "The earlier save is still unconfirmed. This is the profile currently stored. Reopen the editor to check again.",
+            { exact: true },
+          )
+          .waitFor();
+        expect(await model.inputValue()).toBe("sr-pin:synthetic/changed");
+        forwardSave.resolve();
+        expect(await lateReceipt.promise).toBe(200);
+      } finally {
+        forwardSave.resolve();
+        await page.unroute("**/api/project-profile", holdProfileRequest);
+      }
+      await closeProfile.press("Enter");
+      await openProfile.press("Enter");
+      await page
+        .getByText("Saved project profile loaded.", { exact: true })
+        .waitFor();
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/late");
+      expect(
+        await page.getByText(/The earlier save is still unconfirmed/).count(),
+      ).toBe(0);
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");
@@ -423,7 +476,7 @@ it.skipIf(!existsSync(chrome))(
       await page
         .getByText("Saved project profile loaded.", { exact: true })
         .waitFor();
-      expect(await model.inputValue()).toBe("sr-pin:synthetic/changed");
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/late");
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");
