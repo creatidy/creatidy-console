@@ -440,7 +440,7 @@ it.skipIf(!existsSync(chrome))(
         await openProfile.press("Enter");
         await page
           .getByText(
-            "The earlier save is still unconfirmed. This is the profile currently stored. Reopen the editor to check again.",
+            "The earlier save is still unconfirmed. The fields below are an editable draft, not a live view of the saved profile. Reopen the editor to read the saved profile again.",
             { exact: true },
           )
           .waitFor();
@@ -457,9 +457,12 @@ it.skipIf(!existsSync(chrome))(
           .waitFor();
         expect(
           await page
-            .getByText(/The earlier save is still unconfirmed/)
+            .getByText(/editable draft, not a live view of the saved profile/)
             .isVisible(),
         ).toBe(true);
+        expect(await model.inputValue()).toBe(
+          "https://example.invalid/not-a-model",
+        );
         await page.route(
           "**/api/kernel/session-check",
           failProfileSessionCheck,

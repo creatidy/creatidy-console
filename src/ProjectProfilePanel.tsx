@@ -253,8 +253,9 @@ function ProfileEditor({
       <p role="status">{notice}</p>
       {profile !== undefined && !saving && pendingRevision !== null && (
         <p role="status">
-          The earlier save is still unconfirmed. This is the profile currently
-          stored. Reopen the editor to check again.
+          The earlier save is still unconfirmed. The fields below are an
+          editable draft, not a live view of the saved profile. Reopen the
+          editor to read the saved profile again.
         </p>
       )}
       <p role="alert">{error}</p>
