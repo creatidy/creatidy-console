@@ -331,6 +331,38 @@ it.skipIf(!existsSync(chrome))(
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");
+      const failProfileSessionCheck = (route) => route.fulfill({ status: 503 });
+      await page.route("**/api/kernel/session-check", failProfileSessionCheck);
+      try {
+        const toggleProject = page.getByRole("button", {
+          name: "Open project profile",
+        });
+        await toggleProject.press("Enter");
+        await model.fill("unsaved-synthetic-model");
+        await page
+          .getByText(
+            "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
+            { exact: true },
+          )
+          .waitFor({ timeout: 8000 });
+        expect(await project.count()).toBe(0);
+        expect(await hasFocus(toggleProject)).toBe(true);
+      } finally {
+        await page.unroute(
+          "**/api/kernel/session-check",
+          failProfileSessionCheck,
+        );
+      }
+      await page
+        .getByRole("button", { name: "Open project profile" })
+        .press("Enter");
+      await page
+        .getByText("Saved project profile loaded.", { exact: true })
+        .waitFor();
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/compact+v1");
+      await page
+        .getByRole("button", { name: "Close project profile" })
+        .press("Enter");
       await page.evaluate(() =>
         Reflect.deleteProperty(document, "visibilityState"),
       );

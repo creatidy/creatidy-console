@@ -15,7 +15,9 @@ export default function ProjectProfilePanel({
   expired: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [closureNotice, setClosureNotice] = useState("");
   const toggle = useRef<HTMLButtonElement>(null);
+  const editor = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     function hide() {
@@ -38,18 +40,26 @@ export default function ProjectProfilePanel({
         ref={toggle}
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          setClosureNotice("");
+          setOpen(!open);
+        }}
       >
         {open ? "Close project profile" : "Open project profile"}
       </button>
+      <p role="status">{closureNotice}</p>
       {open && (
-        <ProfileEditor
-          expired={expired}
-          close={() => {
-            setOpen(false);
-            if (document.visibilityState === "visible") toggle.current?.focus();
-          }}
-        />
+        <div ref={editor}>
+          <ProfileEditor
+            expired={expired}
+            close={(notice) => {
+              if (editor.current?.contains(document.activeElement))
+                toggle.current?.focus();
+              setClosureNotice(notice);
+              setOpen(false);
+            }}
+          />
+        </div>
       )}
     </section>
   );
@@ -60,7 +70,7 @@ function ProfileEditor({
   close,
 }: {
   expired: () => void;
-  close: () => void;
+  close: (notice: string) => void;
 }) {
   const [profile, setProfile] = useState<ProjectProfile | null>();
   const [notice, setNotice] = useState("Loading project profile.");
@@ -82,6 +92,14 @@ function ProfileEditor({
     });
     const current = () =>
       !lifetime.signal.aborted && document.visibilityState === "visible";
+    const checkFailed = () => {
+      lifetime.abort();
+      onCheckFailed(
+        saveInFlight.current || needsReload.current
+          ? "Session check failed. The save was not confirmed. Reopen the editor to check the saved profile before retrying."
+          : "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
+      );
+    };
     void (async () => {
       try {
         const response = await fetch(endpoint, options());
@@ -112,9 +130,9 @@ function ProfileEditor({
         const response = await fetch("/api/kernel/session-check", options());
         if (!current()) return;
         if (response.status === 401) onExpired();
-        else if (!response.ok) onCheckFailed();
+        else if (!response.ok) checkFailed();
       } catch {
-        if (current()) onCheckFailed();
+        if (current()) checkFailed();
       }
     }, 5000);
     return () => {
