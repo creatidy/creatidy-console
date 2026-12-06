@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { createConnection, createServer } from "node:net";
+import { request } from "node:https";
 import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -24,15 +25,19 @@ const appRoot = join(temporary, "app");
 const startupAddon = join(appRoot, ".cache/native/owner-receiver.node");
 const env = { PATH: process.env.PATH, HOME: temporary, TMPDIR: temporary };
 
-function frame(scope = "program-1") {
+function frame(scope = "program-1", operations?: unknown) {
   const payload = Buffer.from(
     JSON.stringify({
-      contract: "creatidy-kernel-owner-descriptor-v1",
+      contract:
+        operations === undefined
+          ? "creatidy-kernel-owner-descriptor-v1"
+          : "creatidy-kernel-owner-descriptor-v2",
       wire_version: 1,
       role: "owner",
       scope,
       producer: "kernel-1",
       recipient: "console-1",
+      ...(operations === undefined ? {} : { operations }),
     }),
   );
   const header = Buffer.alloc(4);
@@ -123,6 +128,41 @@ describe.skipIf(process.platform !== "linux")("native owner receiver", () => {
       '{"before":false,"cloexec":true,"child":0}',
     );
     expect(output.stdout).toContain("validated");
+  });
+
+  it("accepts declared v2 operation sets and closes invalid declarations without sending", async () => {
+    for (const [operations, expectedCode] of [
+      [["snapshot", "record", "events"], 0],
+      [["snapshot", "record", "events", "proposal", "proposal-chunk"], 0],
+      [
+        [
+          "snapshot",
+          "record",
+          "events",
+          "proposal",
+          "proposal-chunk",
+          "approval-scope",
+          "approval-scope-chunk",
+          "approve",
+        ],
+        0,
+      ],
+      [["snapshot", "record", "events", "approve"], 1],
+    ] as const) {
+      const process = child();
+      const result = collect(process);
+      const channel = process.stdio[3];
+      if (!channel || !("write" in channel)) throw new Error("Missing channel");
+      let received = 0;
+      channel.on("data", (data: Buffer) => {
+        received += data.length;
+      });
+      channel.write(frame("program-1", operations));
+      const output = await result;
+      expect(output.code, output.stderr).toBe(expectedCode);
+      expect(received).toBe(0);
+      if (expectedCode) expect(output.stdout).toContain('"closed":true');
+    }
   });
 
   it("closes a non-socket descriptor on refusal", async () => {
@@ -217,7 +257,7 @@ describe.skipIf(process.platform !== "linux")("native owner receiver", () => {
   });
 
   it("runs the opt-in startup greeting gate and sends no channel data", async () => {
-    const launch = (scope: string) =>
+    const launch = (scope: string, remote: boolean) =>
       spawn(process.execPath, ["server/main.ts", "3"], {
         cwd: appRoot,
         env: {
@@ -226,15 +266,27 @@ describe.skipIf(process.platform !== "linux")("native owner receiver", () => {
           CONSOLE_KERNEL_OWNER_SCOPE: scope,
           CONSOLE_KERNEL_OWNER_PRODUCER: "kernel-1",
           CONSOLE_KERNEL_OWNER_RECIPIENT: "console-1",
-          CONSOLE_ORIGIN: "invalid",
+          CONSOLE_ORIGIN: remote ? "https://console.example.test" : "invalid",
+          ...(remote
+            ? {
+                CONSOLE_BIND_HOST: "0.0.0.0",
+                CONSOLE_TLS_KEY: join(temporary, "unused-key"),
+                CONSOLE_TLS_CERT: join(temporary, "unused-cert"),
+              }
+            : {}),
         },
         stdio: ["ignore", "pipe", "pipe", "pipe"],
       });
-    for (const [scope, error] of [
-      ["program-1", "Invalid URL"],
-      ["other", "Invalid owner greeting"],
-    ]) {
-      const process = launch(scope!);
+    for (const [scope, remote, error] of [
+      ["program-1", false, "Invalid URL"],
+      ["other", false, "Invalid owner greeting"],
+      [
+        "program-1",
+        true,
+        "Kernel owner approval and disposition require loopback",
+      ],
+    ] as const) {
+      const process = launch(scope, remote);
       const result = collect(process);
       const channel = process.stdio[3];
       if (!channel || !("write" in channel))
@@ -243,13 +295,183 @@ describe.skipIf(process.platform !== "linux")("native owner receiver", () => {
       channel.on("data", (data: Buffer) => {
         received += data.length;
       });
-      channel.write(frame());
+      channel.write(
+        remote
+          ? frame(scope, [
+              "snapshot",
+              "record",
+              "events",
+              "approval-disposition",
+              "approval-disposition-v2",
+            ])
+          : frame(),
+      );
       const output = await result;
       expect(output.code).not.toBe(0);
       expect(output.stderr).toContain(error);
       expect(received).toBe(0);
     }
   });
+
+  it.each([
+    ["v1", undefined],
+    ["v2", ["snapshot", "record", "events"]],
+  ] as const)(
+    "starts HTTPS with a read-only %s descriptor but keeps snapshots local",
+    async (version, operations) => {
+      const key = join(temporary, `https-${version}.key`);
+      const cert = join(temporary, `https-${version}.crt`);
+      const tls = spawnSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          key,
+          "-out",
+          cert,
+          "-days",
+          "1",
+          "-subj",
+          "/CN=console.example.test",
+          "-addext",
+          "subjectAltName=DNS:console.example.test,IP:127.0.0.1",
+        ],
+        { env, encoding: "utf8" },
+      );
+      expect(tls.status, tls.stderr).toBe(0);
+      const bind = "127.0.0.1";
+      const origin = "https://console.example.test";
+      const reservation = createServer();
+      await new Promise<void>((resolve) =>
+        reservation.listen(0, bind, resolve),
+      );
+      const address = reservation.address();
+      if (!address || typeof address === "string")
+        throw new Error("Missing port");
+      const { port } = address;
+      await new Promise<void>((resolve) => reservation.close(() => resolve()));
+      const exactOrigin = `${origin}:${port}`;
+      const dir = join(temporary, `state-${version}`);
+      const state = openState(dir);
+      state.db
+        .prepare("INSERT INTO settings (name, value) VALUES ('bootstrap', ?)")
+        .run(
+          JSON.stringify({
+            digest: createHash("sha256")
+              .update("synthetic-setup")
+              .digest("hex"),
+            expires: Date.now() + 60000,
+          }),
+        );
+      state.db.close();
+      const child = spawn(process.execPath, ["server/main.ts", "3"], {
+        cwd: appRoot,
+        env: {
+          ...env,
+          CONSOLE_KERNEL_OWNER: "1",
+          CONSOLE_KERNEL_OWNER_SCOPE: "program-1",
+          CONSOLE_KERNEL_OWNER_PRODUCER: "kernel-1",
+          CONSOLE_KERNEL_OWNER_RECIPIENT: "console-1",
+          CONSOLE_ORIGIN: exactOrigin,
+          CONSOLE_STATE_DIR: dir,
+          CONSOLE_BIND_HOST: bind,
+          CONSOLE_TLS_KEY: key,
+          CONSOLE_TLS_CERT: cert,
+        },
+        stdio: ["ignore", "pipe", "pipe", "pipe"],
+      });
+      const result = collect(child);
+      const ready = new Promise<boolean>((resolve) => {
+        child.stdout!.on("data", (data: Buffer) => {
+          if (data.toString().includes("Creatidy Console listening"))
+            resolve(true);
+        });
+        void result.then(() => resolve(false));
+      });
+      const channel = child.stdio[3];
+      if (!channel || !("write" in channel)) throw new Error("Missing channel");
+      let sent = 0;
+      channel.on("data", (data: Buffer) => {
+        sent += data.length;
+      });
+      channel.write(frame("program-1", operations));
+      const api = (path: string, data?: object, cookie?: string) =>
+        new Promise<{
+          status: number | undefined;
+          body: Record<string, unknown>;
+          cookie: string | undefined;
+        }>((resolve, reject) => {
+          const body = data ? JSON.stringify(data) : undefined;
+          const req = request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              servername: new URL(origin).hostname,
+              ca: readFileSync(cert),
+              path,
+              method: body ? "POST" : "GET",
+              headers: {
+                host: new URL(exactOrigin).host,
+                origin: exactOrigin,
+                ...(cookie ? { cookie } : {}),
+                ...(body
+                  ? {
+                      "content-type": "application/json",
+                      "content-length": Buffer.byteLength(body),
+                    }
+                  : {}),
+              },
+            },
+            (res) => {
+              let text = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk) => {
+                text += chunk;
+              });
+              res.on("end", () =>
+                resolve({
+                  status: res.statusCode,
+                  body: JSON.parse(text),
+                  cookie: res.headers["set-cookie"]?.[0]?.split(";")[0],
+                }),
+              );
+              res.on("error", reject);
+            },
+          );
+          req.on("error", reject);
+          req.end(body);
+        });
+      try {
+        expect(await ready, "valid read-only HTTPS should start").toBe(true);
+        expect(
+          (
+            await api("/api/bootstrap", {
+              token: "synthetic-setup",
+              password: "synthetic-password",
+            })
+          ).status,
+        ).toBe(200);
+        const login = await api("/api/login", {
+          password: "synthetic-password",
+        });
+        expect(login.status).toBe(200);
+        expect((await api("/api/router", undefined, login.cookie)).status).toBe(
+          200,
+        );
+        expect(
+          (await api("/api/kernel/snapshot", {}, login.cookie)).body.status,
+        ).toBe("unavailable");
+        expect(sent).toBe(0);
+      } finally {
+        child.kill("SIGTERM");
+        await result;
+      }
+    },
+  );
 
   it("retains the inherited socket in the real entry point for authenticated reads", async () => {
     const dir = join(temporary, "startup-state");
@@ -424,6 +646,20 @@ describe.skipIf(process.platform !== "linux")("native owner receiver", () => {
         digest,
         text,
       });
+      expect(requests).toEqual([
+        {
+          version: 1,
+          action: "proposal-chunk",
+          offset: 0,
+          proposal_digest: null,
+        },
+      ]);
+      const unsupported = await fetch(`${origin}/api/kernel/owner-review`, {
+        method: "POST",
+        headers: { ...headers, cookie },
+        body: JSON.stringify({ expires_at: "2000000000" }),
+      });
+      expect(unsupported.status).toBe(503);
       expect(requests).toEqual([
         {
           version: 1,

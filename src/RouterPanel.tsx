@@ -1,5 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { RouterView } from "../server/router.ts";
+import { useNavigationFocus } from "./useNavigationFocus.ts";
+
+type ReadIntent = "passive" | "retry" | "refresh";
 
 const descriptions: Record<RouterView["status"], string> = {
   unconfigured:
@@ -17,81 +20,304 @@ const descriptions: Record<RouterView["status"], string> = {
     "The local Router configuration is invalid or has unsafe permissions.",
 };
 
-export default function RouterPanel({ expired }: { expired: () => void }) {
-  const [view, setView] = useState<RouterView | null>(null);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
+const summaries: Record<RouterView["status"], string> = {
+  unconfigured: "Router observer is not configured.",
+  configured: "Router has not been observed yet.",
+  connected: "Router observation available.",
+  denied: "Router observer access denied; no cached facts shown.",
+  disconnected: "Router unavailable; any retained observations are last known.",
+  unsupported: "Unsupported Router observation; no cached facts shown.",
+  configuration_error: "Check the local Router observer configuration.",
+};
 
-  async function load(refresh = false) {
-    if (refresh) setPending(true);
-    try {
-      const response = await fetch(
-        refresh ? "/api/router/refresh" : "/api/router",
-        refresh
-          ? {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: "{}",
-            }
-          : { cache: "no-store" },
-      );
-      if (response.status === 401) {
-        expired();
-        return;
+const busyInstruction =
+  "Router did not queue a refresh. Check Router status if unavailable, then retry the refresh.";
+
+function staleCount(view: RouterView | null) {
+  return (
+    view?.facts?.resources.filter((resource) => resource.freshness === "stale")
+      .length ?? 0
+  );
+}
+
+export default function RouterPanel({ expired }: { expired: () => void }) {
+  const [view, setView] = useState<
+    (RouterView & { refreshUnconfirmed: boolean }) | null
+  >(null);
+  const [activity, setActivity] = useState<ReadIntent | null>(null);
+  const [readFailed, setReadFailed] = useState(false);
+  const [refreshBusy, setRefreshBusy] = useState(false);
+  const [factsOpen, setFactsOpen] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
+  const busyAnnouncementPending = useRef(false);
+  const lastAnnouncement = useRef("");
+  const active = useRef<AbortController | null>(null);
+  const navigation = useNavigationFocus(activity === null);
+  // Only a previously accepted observation can be mistaken for a new one.
+  const uncertainObservation = useRef<string | null>(null);
+
+  async function load(intent: ReadIntent = "passive") {
+    if (document.visibilityState !== "visible") return;
+    const refresh = intent === "refresh";
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const applicable = () =>
+      active.current === controller && document.visibilityState === "visible";
+    const request = async (post = false) => {
+      const deadline = new AbortController();
+      const timer = setTimeout(() => deadline.abort(), post ? 10000 : 5000);
+      const signal = AbortSignal.any([controller.signal, deadline.signal]);
+      try {
+        const response = await fetch(
+          post ? "/api/router/refresh" : "/api/router",
+          {
+            cache: "no-store",
+            signal,
+            ...(post
+              ? {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: "{}",
+                }
+              : {}),
+          },
+        );
+        if (!applicable()) return null;
+        signal.throwIfAborted();
+        if (response.status === 401) {
+          navigation.discard();
+          setView(null);
+          expired();
+          controller.abort();
+          return null;
+        }
+        if (post && response.status === 503) {
+          busyAnnouncementPending.current = true;
+          setRefreshBusy(true);
+          await response.body?.cancel();
+          return null;
+        }
+        if (!response.ok) throw new Error();
+        if (!post) {
+          const result = (await response.json()) as RouterView;
+          signal.throwIfAborted();
+          return result;
+        }
+        // The POST result is never a publication source.
+        await response.body?.cancel();
+        return null;
+      } finally {
+        clearTimeout(timer);
       }
-      if (!response.ok) throw new Error();
-      setView((await response.json()) as RouterView);
-      setError("");
+    };
+    navigation.remember();
+    setAnnouncement(
+      refresh
+        ? "Requesting a Router observation."
+        : intent === "retry"
+          ? "Checking Router status again."
+          : "",
+    );
+    setActivity(intent);
+    const announce = (message: string, key = message) => {
+      if (busyAnnouncementPending.current) {
+        busyAnnouncementPending.current = false;
+        setAnnouncement(`${busyInstruction} ${message}`);
+      } else if (intent !== "passive" || key !== lastAnnouncement.current) {
+        setAnnouncement(message);
+      }
+      lastAnnouncement.current = key;
+    };
+    try {
+      if (refresh) {
+        busyAnnouncementPending.current = false;
+        setRefreshBusy(false);
+        // Keep the baseline even if the POST is interrupted, or the cache
+        // cannot be read afterwards. Only producer evidence can resolve it.
+        uncertainObservation.current = view?.observation ?? null;
+        try {
+          await request(true);
+        } catch {
+          // A producer observation can outlast the browser's refresh request.
+        }
+      }
+      if (!applicable() || controller.signal.aborted) return;
+      const next = await request();
+      if (!next || !applicable()) return;
+      if (next.observation !== uncertainObservation.current)
+        uncertainObservation.current = null;
+      const refreshUnconfirmed =
+        next.status === "connected" && uncertainObservation.current !== null;
+      navigation.remember();
+      setView({
+        ...next,
+        refreshUnconfirmed,
+      });
+      setReadFailed(false);
+      const summary = refreshUnconfirmed
+        ? "New Router observation unconfirmed; displaying last-known facts if available."
+        : summaries[next.status];
+      const stale = staleCount(next);
+      announce(
+        `${summary}${stale ? " The sample includes resources reported stale." : ""}${next.gap ? ` ${next.gap}` : ""}`,
+        JSON.stringify([summary, next.observation, next.gap, stale]),
+      );
     } catch {
-      setError(
-        "Console could not retrieve Router status. Check the application connection.",
-      );
-      setView((previous) =>
-        previous
-          ? {
-              ...previous,
-              status: "disconnected",
-              last_known: previous.facts !== null,
-            }
-          : null,
-      );
+      if (applicable()) {
+        navigation.remember();
+        setView(null);
+        setReadFailed(true);
+        announce("Router status unavailable. Check the Console connection.");
+      }
     } finally {
-      if (refresh) setPending(false);
+      if (active.current === controller) {
+        active.current = null;
+        setActivity(null);
+      }
     }
   }
+  const reconcile = useEffectEvent((foreground = false) => {
+    if (
+      foreground ||
+      (!active.current &&
+        (readFailed || view?.facts || view?.origin || view?.gap))
+    )
+      void load();
+  });
   useEffect(() => {
-    void load();
+    reconcile(true);
+    const visibility = () => {
+      if (document.visibilityState === "visible") {
+        reconcile(true);
+        return;
+      }
+      navigation.remember();
+      active.current?.abort();
+      active.current = null;
+      setAnnouncement("");
+      setView(null);
+      setActivity(null);
+    };
+    document.addEventListener("visibilitychange", visibility);
+    const timer = setInterval(() => reconcile(), 10000);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", visibility);
+      active.current?.abort();
+      active.current = null;
+    };
   }, []);
 
+  const pending = activity === "refresh" || activity === "retry";
+  const staleResources = staleCount(view);
+  const canRefresh =
+    view !== null &&
+    view.status !== "unconfigured" &&
+    view.status !== "configuration_error";
   return (
-    <section aria-labelledby="router-heading">
-      <h2 id="router-heading">Router observer</h2>
-      {error && <p role="alert">{error}</p>}
-      {!view ? (
-        <p>Checking connection configuration.</p>
+    <section aria-labelledby="router-heading" ref={navigation.scope}>
+      <h2 id="router-heading" tabIndex={-1} ref={navigation.fallback}>
+        Router observer
+      </h2>
+      <div className="visually-hidden" role="status">
+        {announcement}
+      </div>
+      {readFailed && activity === null && (
+        <p>
+          Console could not retrieve Router status. Check the application
+          connection.
+        </p>
+      )}
+      {refreshBusy && (
+        <p>
+          Your last refresh request was not queued. If you still need a new
+          observation, check Router status before trying the refresh again.
+        </p>
+      )}
+      <button
+        type="button"
+        aria-disabled={pending}
+        onClick={() => {
+          if (!pending) void load(canRefresh ? "refresh" : "retry");
+        }}
+      >
+        {activity === "refresh"
+          ? "Refreshing Router"
+          : activity === "retry"
+            ? "Checking Router status"
+            : canRefresh
+              ? "Refresh Router"
+              : "Retry Router status"}
+      </button>
+      {!view || activity !== null ? (
+        !readFailed || activity !== null ? (
+          <p>Checking connection configuration and session.</p>
+        ) : null
       ) : (
         <>
-          <p role="status">{descriptions[view.status]}</p>
+          <p>
+            {view.refreshUnconfirmed
+              ? "Console could not confirm a new Router observation."
+              : descriptions[view.status]}
+          </p>
           {view.origin && (
             <p>
               Configured origin: <code>{view.origin}</code>. This is not a
               verified producer instance identity.
             </p>
           )}
-          {view.gap && <p role="status">{view.gap}</p>}
-          {view.last_known && <p>Last-known data follows; it may be stale.</p>}
-          <button
-            type="button"
-            disabled={
-              pending ||
-              view.status === "unconfigured" ||
-              view.status === "configuration_error"
-            }
-            onClick={() => void load(true)}
-          >
-            {pending ? "Refreshing Router" : "Refresh Router"}
-          </button>
+          {view.adminDestination && !view.refreshUnconfirmed ? (
+            <p>
+              <a
+                href={view.adminDestination}
+                data-navigation-focus={view.adminDestination}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open Router administration at{" "}
+                <code>{view.adminDestination}</code> (new tab)
+              </a>
+              . Router handles its own sign-in. An existing session may not be
+              sent on cross-site arrival; sign in there if requested.
+            </p>
+          ) : (
+            <p>
+              Router administration link unavailable. It requires confirmed
+              local administration, a successful observer refresh, and distinct
+              Console and Router hostnames.
+            </p>
+          )}
+          {view.gap && <p>{view.gap}</p>}
+          {(view.last_known || view.refreshUnconfirmed) && (
+            <p>Last-known data follows; it may be stale.</p>
+          )}
           {view.facts && (
+            <p>
+              {view.last_known || view.refreshUnconfirmed
+                ? "Last-known inventory"
+                : "Observed inventory"}
+              : {view.facts.resource_count} resources, {view.facts.source_count}{" "}
+              sources, {view.facts.discovery_count} discoveries.
+            </p>
+          )}
+          {staleResources > 0 && (
+            <p>
+              Resources reported stale at the last observation: {staleResources}{" "}
+              in the displayed sample.
+            </p>
+          )}
+        </>
+      )}
+      {view?.facts && (
+        <details
+          open={factsOpen}
+          onToggle={(event) => setFactsOpen(event.currentTarget.open)}
+        >
+          <summary data-navigation-focus="router-observations">
+            Inspect Router observations
+          </summary>
+          {activity === null && (
             <>
               <h3>Resources</h3>
               {view.facts.resource_count > view.facts.resources.length && (
@@ -226,7 +452,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               </p>
             </>
           )}
-        </>
+        </details>
       )}
     </section>
   );

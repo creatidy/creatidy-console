@@ -7,8 +7,37 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
+import { isLoopbackListener, isLoopbackOrigin } from "./loopback.ts";
 import { openState } from "./state.ts";
-import { createRouterObserver } from "./router.ts";
+import { createRouterObserver, RouterRefreshBusy } from "./router.ts";
+import { inspectEmptyMiSnapshot } from "./mi-empty-snapshot.ts";
+import {
+  compareMiPublications,
+  inspectMiPublication,
+  type ExpectedMiReference,
+} from "./mi-publication.ts";
+import {
+  InvalidOwnerResponse,
+  SnapshotChanged,
+  type KernelDecision,
+  type KernelCorrelation,
+  type KernelSnapshotStatus,
+  type KernelAuthorityCutoff,
+} from "./kernel-owner-transport.ts";
+import type { OwnerPairing } from "./kernel-owner-greeting.ts";
+import { UnsupportedOwnerPayload } from "./kernel-owner-proposal.ts";
+import type { ForgejoSubject } from "./forgejo-navigation.ts";
+import {
+  ownerIdentityDigest,
+  parseOwnerJson,
+  prepareLocalOwnerCommand,
+  restoreOwnerApproval,
+  type ApprovalDisposition,
+  type OwnerObservation,
+} from "./kernel-owner-v1.ts";
+
+class KernelReadBusy extends Error {}
+const KERNEL_READ_LIMIT = 16;
 
 declare module "fastify" {
   interface Session {
@@ -24,10 +53,71 @@ export interface AppOptions {
   tls?: { key: Buffer; cert: Buffer };
   kernelOwner?: {
     scope: string;
-    readProposal: () => Promise<{ digest: string; text: string }>;
+    pairing?: OwnerPairing;
+    historyVersion?: 1 | 2;
+    proposalSupported?: boolean;
+    approvalScopeSupported?: boolean;
+    approvalSupported?: boolean;
+    readProposal: () => Promise<ProposalObservation>;
+    snapshotAvailable?: () => boolean;
+    snapshotVersionUnsupported?: () => boolean;
+    readSnapshot?: (selection?: {
+      page: number;
+      epoch: string;
+      sequence: string;
+    }) => Promise<{
+      scope: string;
+      epoch: string;
+      sequence: string;
+      revision: string | null;
+      authorityCutoff?: KernelAuthorityCutoff;
+      startPage: number;
+      nextPage: number | null;
+      status: string;
+      history: "initial" | "continuous" | "gap" | "unknown";
+      counts: Record<string, { sampled: number; total: number }>;
+      workUnits: ((string | null)[] | null)[];
+      attempts: ((string | null)[] | null)[];
+      decisions: (KernelDecision | null)[];
+      correlations: (KernelCorrelation | null)[];
+      commandCoverage: { sampled: number; total: number; complete: boolean };
+    }>;
+    readApprovalScope?: () => Promise<{
+      digest: string;
+      proposalDigest: string;
+      text: string;
+      owner?: string;
+    }>;
+    readRevision?: () => Promise<{
+      revision: string;
+      status: string;
+      specDigest?: string;
+    }>;
+    canSend?: () => boolean;
+    sendCommand?: (
+      command: ReturnType<typeof prepareLocalOwnerCommand>,
+    ) => Promise<OwnerObservation>;
+    canReplay?: (
+      command: ReturnType<typeof prepareLocalOwnerCommand>,
+    ) => boolean;
+    replayCommand?: (
+      command: ReturnType<typeof prepareLocalOwnerCommand>,
+    ) => Promise<OwnerObservation>;
+    canReadDisposition?: (
+      command: ReturnType<typeof prepareLocalOwnerCommand>,
+    ) => boolean;
+    readDisposition?: (
+      command: ReturnType<typeof prepareLocalOwnerCommand>,
+    ) => Promise<ApprovalDisposition>;
     close: () => void;
   };
 }
+
+type ProposalObservation = {
+  digest: string;
+  text: string;
+  forgejoSubjects?: ForgejoSubject[];
+};
 
 export async function createApp(options: AppOptions) {
   const origin = new URL(options.origin);
@@ -36,10 +126,7 @@ export async function createApp(options: AppOptions) {
     origin.username ||
     origin.password ||
     (origin.protocol !== "https:" &&
-      !(
-        origin.protocol === "http:" &&
-        ["127.0.0.1", "[::1]", "localhost"].includes(origin.hostname)
-      ))
+      !(origin.protocol === "http:" && isLoopbackOrigin(origin)))
   ) {
     throw new Error("Origin must be exact HTTPS or loopback HTTP");
   }
@@ -50,6 +137,11 @@ export async function createApp(options: AppOptions) {
     store,
     revoke,
     clock: now,
+    beginOwnerCommand,
+    ownerCommandBlocked,
+    beginOwnerReplay,
+    dispatchOwnerCommand,
+    recordOwnerReceipt,
   } = openState(options.stateDirectory, options.now);
   let signing = db
     .prepare("SELECT value FROM settings WHERE name = 'signing_key'")
@@ -79,7 +171,36 @@ export async function createApp(options: AppOptions) {
   });
   const cookieName =
     origin.protocol === "https:" ? "__Host-console" : "console";
-  const routerObserver = createRouterObserver(options.stateDirectory);
+  const routerObserver = createRouterObserver(
+    options.stateDirectory,
+    localConsoleOrigin,
+  );
+  function localConsoleOrigin() {
+    const listener = app.server.address();
+    return listener &&
+      typeof listener !== "string" &&
+      isLoopbackListener(listener.address) &&
+      isLoopbackOrigin(origin)
+      ? origin.origin
+      : null;
+  }
+  const snapshotStatus = (): KernelSnapshotStatus => {
+    const channel = options.kernelOwner;
+    if (!localConsoleOrigin() || !channel?.readSnapshot) return "unavailable";
+    if (channel.snapshotVersionUnsupported?.()) return "unsupported";
+    return channel.snapshotAvailable?.() === false ? "disconnected" : "ready";
+  };
+  const admitMiInspection: import("fastify").onRequestAsyncHookHandler = async (
+    request,
+    reply,
+  ) => {
+    if (!localConsoleOrigin())
+      return reply
+        .code(403)
+        .send({ error: "Offline MI inspection requires a local Console" });
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+  };
   await app.register(cookie);
   app.addHook("onRequest", async (request, reply) => {
     reply
@@ -104,8 +225,8 @@ export async function createApp(options: AppOptions) {
       return reply.code(403).send({ error: "Request origin denied" });
     }
   });
-  // Bypass the session plugin's rolling/expired-cookie handling for this
-  // read-only check. Use its pinned decoder and the same signed generation.
+  // Passive session checks and Router reconciliation must not renew sessions.
+  // Use the pinned decoder and the same signed generation without touching it.
   const Session = createRequire(import.meta.url)(
     "@fastify/session/lib/session",
   ) as {
@@ -118,7 +239,8 @@ export async function createApp(options: AppOptions) {
   app.addHook("onRequest", async (request, reply) => {
     if (
       request.method !== "GET" ||
-      request.routeOptions.url !== "/api/kernel/session-check"
+      (request.routeOptions.url !== "/api/kernel/session-check" &&
+        request.routeOptions.url !== "/api/router")
     )
       return;
     const cookieValue = request.cookies[cookieName];
@@ -149,7 +271,11 @@ export async function createApp(options: AppOptions) {
       expiryTime <= Date.now()
     )
       return reply.code(401).send({ error: "Login required" });
-    return reply.send({ authenticated: true });
+    return reply.send(
+      request.routeOptions.url === "/api/router"
+        ? routerObserver.view()
+        : { authenticated: true, snapshotStatus: snapshotStatus() },
+    );
   });
   await app.register(session, {
     secret: String(signing),
@@ -212,10 +338,16 @@ export async function createApp(options: AppOptions) {
       throw error;
     }
   }
-  app.get("/api/session", async (request) => ({
-    configured: Boolean(owner()),
-    authenticated: await authenticated(request),
-  }));
+  app.get("/api/session", async (request) => {
+    const signedIn = await authenticated(request);
+    const miInspectionOrigin = signedIn && localConsoleOrigin();
+    return {
+      configured: Boolean(owner()),
+      authenticated: signedIn,
+      ...(signedIn ? { kernelSnapshotStatus: snapshotStatus() } : {}),
+      ...(miInspectionOrigin ? { miInspectionOrigin } : {}),
+    };
+  });
   app.post<{ Body: { token?: unknown; password?: unknown } }>(
     "/api/bootstrap",
     async (request, reply) => {
@@ -336,54 +468,944 @@ export async function createApp(options: AppOptions) {
       return reply.code(401).send({ error: "Login required" });
     return { message: "Console session authenticated." };
   });
-  app.get("/api/router", async (request, reply) => {
+  app.get("/api/router", async (_request, reply) =>
+    reply.code(401).send({ error: "Login required" }),
+  );
+  app.post("/api/router/refresh", async (request, reply) => {
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    if (reply.raw.destroyed || request.raw.socket.destroyed) return reply;
+    try {
+      await routerObserver.refresh();
+    } catch (error) {
+      if (error instanceof RouterRefreshBusy)
+        return reply.code(503).send({ error: "Router refresh busy" });
+      throw error;
+    }
     if (!(await authenticated(request)))
       return reply.code(401).send({ error: "Login required" });
     return routerObserver.view();
   });
-  app.post("/api/router/refresh", async (request, reply) => {
-    if (!(await authenticated(request)))
-      return reply.code(401).send({ error: "Login required" });
-    const result = await routerObserver.refresh();
-    if (!(await authenticated(request)))
-      return reply.code(401).send({ error: "Login required" });
-    return result;
-  });
-  let proposalRead: Promise<{ digest: string; text: string }> | undefined;
+  let kernelRead: Promise<void> = Promise.resolve();
+  let kernelReadActive = false;
+  let ownerSequenceActive = false;
+  const ownerBusy = () => kernelReadActive || ownerSequenceActive;
+  const liveResponse = (reply: import("fastify").FastifyReply) =>
+    !reply.raw.destroyed && !reply.request.raw.socket.destroyed;
+  type ReadWaiter = () => Promise<boolean>;
+  type QueuedRead<T> = { pending: Promise<T>; waiters: Set<ReadWaiter> };
+  async function serializeKernelRead<T>(
+    waiters: Set<ReadWaiter>,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    const previous = kernelRead;
+    let release!: () => void;
+    kernelRead = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await previous;
+      for (const admit of waiters) {
+        if (!(await admit())) continue;
+        if (ownerBusy()) throw new KernelReadBusy();
+        return await runKernelRead(read);
+      }
+      throw new KernelReadBusy();
+    } finally {
+      release();
+    }
+  }
+  async function runKernelRead<T>(read: () => Promise<T>): Promise<T> {
+    kernelReadActive = true;
+    try {
+      return await read();
+    } finally {
+      kernelReadActive = false;
+    }
+  }
+  const proposalReads = new Map<string, QueuedRead<ProposalObservation>>();
+  type ReadSnapshot = NonNullable<
+    NonNullable<AppOptions["kernelOwner"]>["readSnapshot"]
+  >;
+  type SnapshotResult =
+    | { status: "observed"; snapshot: Awaited<ReturnType<ReadSnapshot>> }
+    | { status: "busy" | "resync-required" | "read-unavailable" };
+  type SnapshotWaiter = (result: SnapshotResult) => void;
+  let snapshotRead: { key: string; waiters: Set<SnapshotWaiter> } | undefined;
+  const approvalScopeReads = new Map<
+    string,
+    QueuedRead<{ digest: string; proposalDigest: string; text: string }>
+  >();
+  const readCount = () =>
+    proposalReads.size + approvalScopeReads.size + (snapshotRead ? 1 : 0);
+  const readQueueFull = () => readCount() >= KERNEL_READ_LIMIT;
+  const readsPending = () => readCount() > 0;
+  const sessionKey = (request: import("fastify").FastifyRequest) =>
+    JSON.stringify([request.session.sessionStoreId, request.session.sessionId]);
+  async function coalesceKernelRead<T>(
+    reads: Map<string, QueuedRead<T>>,
+    reply: import("fastify").FastifyReply,
+    read: () => Promise<T>,
+    skipSnapshots: boolean,
+  ) {
+    const key = sessionKey(reply.request);
+    let entry = reads.get(key);
+    if (!entry) {
+      if (readQueueFull() || (skipSnapshots && snapshotRead))
+        throw new KernelReadBusy();
+      const waiters = new Set<ReadWaiter>();
+      entry = { waiters, pending: serializeKernelRead(waiters, read) };
+      reads.set(key, entry);
+    }
+    if (entry.waiters.size >= KERNEL_READ_LIMIT) throw new KernelReadBusy();
+    // A queued read has less time to start than the browser's read deadline.
+    // Each live waiter has its own admission check; an abandoned first caller
+    // cannot cancel a coalesced same-session read for the others.
+    const deadline = performance.now() + 4000;
+    const live = () => liveResponse(reply) && performance.now() < deadline;
+    const admit = async () =>
+      live() && (await authenticated(reply.request)) && live();
+    entry.waiters.add(admit);
+    try {
+      return await entry.pending;
+    } finally {
+      entry.waiters.delete(admit);
+      if (reads.get(key) === entry) reads.delete(key);
+    }
+  }
   app.get("/api/kernel/owner", async (request, reply) => {
     if (!(await authenticated(request)))
       return reply.code(401).send({ error: "Login required" });
     const ownerChannel = options.kernelOwner;
-    if (!ownerChannel) return { status: "unavailable", actions: [] };
-    let proposal: { digest: string; text: string } | undefined;
+    if (!ownerChannel || ownerChannel.proposalSupported === false)
+      return { status: "unavailable", actions: [] };
+    let proposal: ProposalObservation | undefined;
+    let failure = "disconnected";
     try {
-      proposalRead ??= ownerChannel.readProposal();
-      const pending = proposalRead;
-      try {
-        proposal = await pending;
-      } finally {
-        if (proposalRead === pending) proposalRead = undefined;
-      }
-    } catch {
+      proposal = await coalesceKernelRead(
+        proposalReads,
+        reply,
+        ownerChannel.readProposal,
+        true,
+      );
+    } catch (error) {
+      if (error instanceof UnsupportedOwnerPayload) failure = "unsupported";
+      else if (error instanceof InvalidOwnerResponse) failure = "invalid";
+      else if (error instanceof KernelReadBusy) failure = "busy";
       // Do not expose producer errors or retain partial observations.
     }
     if (!(await authenticated(request)))
       return reply.code(401).send({ error: "Login required" });
-    if (!proposal) return { status: "disconnected", actions: [] };
+    if (failure === "busy")
+      return reply.code(503).send({ error: "Kernel read busy" });
+    if (!proposal) return { status: failure, actions: [] };
+    let approve = false;
+    if (
+      ownerChannel.approvalSupported &&
+      ownerChannel.sendCommand &&
+      ownerChannel.canSend &&
+      ownerChannel.readRevision &&
+      ownerChannel.readApprovalScope
+    ) {
+      try {
+        approve =
+          (
+            await coalesceKernelRead(
+              approvalScopeReads,
+              reply,
+              ownerChannel.readApprovalScope,
+              true,
+            )
+          ).proposalDigest === proposal.digest;
+      } catch (error) {
+        if (error instanceof KernelReadBusy) {
+          if (!(await authenticated(request)))
+            return reply.code(401).send({ error: "Login required" });
+          return reply.code(503).send({ error: "Kernel read busy" });
+        }
+        // An otherwise supported proposal need not have a usable approval scope.
+      }
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+    }
     return {
       status: "connected",
-      actions: [],
+      actions: approve ? ["approve"] : [],
       scope: ownerChannel.scope,
       digest: proposal.digest,
       text: proposal.text,
+      ...(localConsoleOrigin() && proposal.forgejoSubjects?.length
+        ? { forgejoSubjects: proposal.forgejoSubjects }
+        : {}),
     };
+  });
+  app.get("/api/kernel/approval-scope", async (request, reply) => {
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    const channel = options.kernelOwner;
+    if (
+      !(channel?.approvalScopeSupported ?? channel?.approvalSupported) ||
+      !channel?.readApprovalScope
+    )
+      return { status: "unavailable" };
+    let observation:
+      { digest: string; proposalDigest: string; text: string } | undefined;
+    let failure = "disconnected";
+    try {
+      observation = await coalesceKernelRead(
+        approvalScopeReads,
+        reply,
+        channel.readApprovalScope,
+        false,
+      );
+    } catch (error) {
+      if (error instanceof UnsupportedOwnerPayload) failure = "unsupported";
+      else if (error instanceof InvalidOwnerResponse) failure = "invalid";
+      else if (error instanceof KernelReadBusy) failure = "busy";
+      // Do not expose producer errors or retain partial observations.
+    }
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    if (failure === "busy")
+      return reply.code(503).send({ error: "Kernel read busy" });
+    return observation
+      ? {
+          status: "connected",
+          scope: channel.scope,
+          digest: observation.digest,
+          proposalDigest: observation.proposalDigest,
+          text: observation.text,
+        }
+      : { status: failure };
+  });
+  const replayable = new Map<
+    string,
+    ReturnType<typeof prepareLocalOwnerCommand>
+  >();
+  const pendingReceipts = new Map<
+    string,
+    {
+      command: ReturnType<typeof prepareLocalOwnerCommand>;
+      receipt: ApprovalDisposition;
+    }
+  >();
+  function persistReceipt(
+    command: ReturnType<typeof prepareLocalOwnerCommand>,
+    receipt: ApprovalDisposition,
+  ) {
+    if (
+      receipt.kind !== "historical-receipt-shape" &&
+      receipt.kind !== "terminal-refusal"
+    )
+      return;
+    pendingReceipts.set(command.commandId, { command, receipt });
+    try {
+      recordOwnerReceipt(command, receipt);
+    } catch {
+      recordOwnerReceipt(command, receipt);
+    }
+    pendingReceipts.delete(command.commandId);
+    replayable.delete(command.commandId);
+    if (receipt.kind === "terminal-refusal") reviews.clear();
+  }
+  type DispositionRow = {
+    command_id: string;
+    scope: string;
+    input: Uint8Array;
+    producer: string | null;
+    recipient: string | null;
+    actor_digest: string | null;
+    history_version: number | null;
+  };
+  function dispositionCommand(
+    row: DispositionRow,
+    channel: AppOptions["kernelOwner"],
+  ) {
+    if (
+      !channel?.pairing ||
+      !channel.readDisposition ||
+      !channel.canReadDisposition ||
+      channel.scope !== row.scope ||
+      channel.pairing.producer !== row.producer ||
+      channel.pairing.recipient !== row.recipient ||
+      row.actor_digest === null ||
+      (row.history_version !== 1 && row.history_version !== 2)
+    )
+      return;
+    const command = restoreOwnerApproval(row.scope, row.command_id, row.input, {
+      ...channel.pairing,
+      actorDigest: row.actor_digest,
+      historyVersion: row.history_version,
+    });
+    if (channel.canReadDisposition(command)) return command;
+  }
+  function observeDispatch(
+    command: ReturnType<typeof prepareLocalOwnerCommand>,
+    promise: Promise<OwnerObservation>,
+    channel: NonNullable<AppOptions["kernelOwner"]>,
+  ) {
+    const observed = promise.then((result) => {
+      if (
+        result.kind === "unknown" &&
+        !command.binding?.historyVersion &&
+        channel.approvalSupported &&
+        channel.canReplay?.(command) &&
+        channel.replayCommand
+      )
+        replayable.set(command.commandId, command);
+      persistReceipt(command, result);
+      return result;
+    });
+    // The transaction can fail after callback entry, leaving no caller awaiting it.
+    void observed.catch(() => {});
+    return observed;
+  }
+  app.get("/api/kernel/owner-journal", async (request, reply) => {
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    const channel = options.kernelOwner;
+    try {
+      for (const { command, receipt } of pendingReceipts.values()) {
+        try {
+          persistReceipt(command, receipt);
+        } catch {
+          // Keep the receipt for another local retry and expose other records.
+        }
+      }
+      const rows = db
+        .prepare(
+          "SELECT * FROM owner_commands ORDER BY created DESC, command_id LIMIT 128",
+        )
+        .all();
+      const commands = rows.map((row) => {
+        const input = Buffer.from(row.input as Uint8Array);
+        if (input.length < 5 || input.readUInt32BE(0) !== input.length - 4)
+          throw new Error("Invalid journal frame");
+        const parsed = parseOwnerJson(
+          new TextDecoder("utf-8", { fatal: true }).decode(input.subarray(4)),
+        );
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed) ||
+          !("action" in parsed) ||
+          !("command_id" in parsed) ||
+          parsed.command_id !== row.command_id ||
+          typeof parsed.action !== "string" ||
+          !["approve", "start-managed", "stop", "reconcile"].includes(
+            parsed.action,
+          )
+        )
+          throw new Error("Invalid journal record");
+        const integerText = (value: unknown, pattern: RegExp) => {
+          if (
+            !(
+              typeof value === "bigint" ||
+              (typeof value === "number" && Number.isSafeInteger(value))
+            ) ||
+            !pattern.test(String(value))
+          )
+            throw new Error("Invalid journal integer");
+          return String(value);
+        };
+        let approval = null;
+        if (parsed.action === "approve") {
+          const fields = parsed as Record<string, unknown>;
+          if (
+            typeof fields.decision_id !== "string" ||
+            !fields.decision_id.trim() ||
+            Array.from(fields.decision_id).length > 256 ||
+            typeof fields.proposal_digest !== "string" ||
+            !/^[0-9a-f]{64}$/.test(fields.proposal_digest) ||
+            typeof fields.scope_digest !== "string" ||
+            !/^[0-9a-f]{64}$/.test(fields.scope_digest)
+          )
+            throw new Error("Invalid journal approval");
+          approval = {
+            revision: integerText(
+              fields.expected_revision,
+              /^(?:-1|0|[1-9][0-9]*)$/,
+            ),
+            proposalDigest: fields.proposal_digest,
+            scopeDigest: fields.scope_digest,
+            decisionId: fields.decision_id,
+            requestedExpiry: integerText(fields.expires_at, /^[1-9][0-9]*$/),
+          };
+        }
+        const storedReceipt =
+          row.receipt === null ? null : JSON.parse(String(row.receipt));
+        if (
+          (row.outcome !== "unknown" &&
+            row.outcome !== "historical" &&
+            row.outcome !== "refused") ||
+          (row.outcome !== "historical" && storedReceipt !== null) ||
+          (row.outcome === "refused" &&
+            (parsed.action !== "approve" || row.history_version !== 2)) ||
+          (row.outcome === "historical" &&
+            (!storedReceipt ||
+              storedReceipt.kind !== "historical-receipt-shape"))
+        )
+          throw new Error("Invalid journal outcome");
+        if (storedReceipt) {
+          if (
+            storedReceipt.action !== parsed.action ||
+            typeof storedReceipt.status !== "string" ||
+            !["approved", "accepted", "recorded"].includes(
+              storedReceipt.status,
+            ) ||
+            ![null, "unknown", "bound-managed-target-settled"].includes(
+              storedReceipt.settlement,
+            ) ||
+            (parsed.action === "approve" &&
+              (typeof storedReceipt.decision_id !== "string" ||
+                typeof storedReceipt.spec_digest !== "string" ||
+                !/^[0-9a-f]{64}$/.test(storedReceipt.spec_digest) ||
+                !(
+                  typeof storedReceipt.expires_at === "string" ||
+                  (typeof storedReceipt.expires_at === "number" &&
+                    Number.isSafeInteger(storedReceipt.expires_at))
+                ) ||
+                !/^[1-9][0-9]*$/.test(String(storedReceipt.expires_at))))
+          )
+            throw new Error("Invalid journal receipt");
+        }
+        const receipt = storedReceipt && {
+          kind: storedReceipt.kind,
+          action: storedReceipt.action,
+          status: storedReceipt.status,
+          settlement: storedReceipt.settlement,
+          ...(storedReceipt.action === "approve"
+            ? {
+                decisionId: storedReceipt.decision_id,
+                specDigest: storedReceipt.spec_digest,
+                effectiveExpiry: String(storedReceipt.expires_at),
+              }
+            : {}),
+        };
+        const command = replayable.get(String(row.command_id));
+        return {
+          commandId: row.command_id,
+          scope: row.scope,
+          ...(row.producer !== null
+            ? { producer: row.producer, recipient: row.recipient }
+            : {}),
+          action: parsed.action,
+          approval,
+          outcome: row.outcome,
+          receipt,
+          ...(pendingReceipts.has(String(row.command_id))
+            ? { receiptPending: true }
+            : {}),
+          created: row.created,
+          canRecover:
+            row.outcome === "unknown" &&
+            !pendingReceipts.has(String(row.command_id)) &&
+            !!dispositionCommand(row as unknown as DispositionRow, channel),
+          canReplay:
+            row.outcome === "unknown" &&
+            !pendingReceipts.has(String(row.command_id)) &&
+            !!command &&
+            command.scope === row.scope &&
+            channel?.scope === row.scope &&
+            channel.approvalSupported === true &&
+            !!channel.canReplay?.(command) &&
+            !!channel.replayCommand,
+        };
+      });
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      return { status: "available", commands };
+    } catch {
+      return reply.code(503).send({ error: "Command history unavailable" });
+    }
+  });
+  type Review = {
+    binding: string;
+    expires: number;
+    scopeDigest: string;
+    proposalDigest: string;
+    revision: string;
+    approvalExpiry: string;
+  };
+  const reviews = new Map<string, Review>();
+  const binding = (request: import("fastify").FastifyRequest) =>
+    createHash("sha256")
+      .update(request.session.sessionStoreId)
+      .update("\0")
+      .update(request.session.sessionId)
+      .digest("hex");
+  app.post("/api/kernel/owner-review", async (request, reply) => {
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    const channel = options.kernelOwner;
+    if (
+      !channel?.approvalSupported ||
+      !channel.readApprovalScope ||
+      !channel.readRevision ||
+      !channel.canSend ||
+      !channel.sendCommand
+    )
+      return reply
+        .code(503)
+        .send({ error: "Kernel owner capability unavailable" });
+    if (ownerCommandBlocked(channel.scope, channel.pairing?.producer))
+      return reply
+        .code(409)
+        .send({ error: "Unresolved command; inspect history" });
+    const body = request.body;
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return reply.code(400).send({ error: "Invalid request" });
+    const input = body as Record<string, unknown>;
+    if (
+      Object.keys(input).length !== 1 ||
+      typeof input.expires_at !== "string" ||
+      !/^[1-9][0-9]{0,18}$/.test(input.expires_at) ||
+      BigInt(input.expires_at) > 9223372036854775807n
+    )
+      return reply.code(400).send({ error: "Invalid request" });
+    if (BigInt(input.expires_at) <= BigInt(Math.floor(now() / 1000)))
+      return reply.code(409).send({ error: "Approval deadline expired" });
+    const originalBinding = binding(request);
+    // Keep snapshot sampling out of multi-exchange review and dispatch paths.
+    if (ownerBusy())
+      return reply.code(503).send({ error: "Review unavailable" });
+    ownerSequenceActive = true;
+    try {
+      const proposal = await channel.readProposal();
+      const scope = await channel.readApprovalScope();
+      const revision = await channel.readRevision();
+      if (
+        !(await authenticated(request)) ||
+        binding(request) !== originalBinding
+      )
+        return reply.code(401).send({ error: "Login required" });
+      if (scope.proposalDigest !== proposal.digest)
+        return reply.code(409).send({ error: "Review changed" });
+      const time = now();
+      if (BigInt(input.expires_at) <= BigInt(Math.floor(time / 1000)))
+        return reply.code(409).send({ error: "Approval deadline expired" });
+      for (const [key, value] of reviews)
+        if (value.expires <= time) reviews.delete(key);
+      if (reviews.size >= 32)
+        return reply.code(503).send({ error: "Review unavailable" });
+      const review = randomBytes(32).toString("hex");
+      reviews.set(review, {
+        binding: originalBinding,
+        expires: time + 60_000,
+        scopeDigest: scope.digest,
+        proposalDigest: proposal.digest,
+        revision: revision.revision,
+        approvalExpiry: input.expires_at,
+      });
+      return {
+        review,
+        scope: channel.scope,
+        scopeDigest: scope.digest,
+        proposalDigest: proposal.digest,
+        revision: revision.revision,
+        status: revision.status,
+        approvalExpiry: input.expires_at,
+        text: scope.text,
+      };
+    } catch {
+      return reply.code(503).send({ error: "Review unavailable" });
+    } finally {
+      ownerSequenceActive = false;
+    }
   });
   app.post("/api/kernel/owner", async (request, reply) => {
     if (!(await authenticated(request)))
       return reply.code(401).send({ error: "Login required" });
-    return reply
-      .code(503)
-      .send({ error: "Kernel owner capability unavailable" });
+    const channel = options.kernelOwner;
+    if (
+      !channel?.approvalSupported ||
+      !channel.readApprovalScope ||
+      !channel.readRevision ||
+      !channel.canSend ||
+      !channel.sendCommand
+    )
+      return reply.code(503).send({
+        kind: "not-sent",
+        error: "Kernel owner capability unavailable",
+      });
+    const body = request.body;
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return reply.code(400).send({ error: "Invalid request" });
+    const input = body as Record<string, unknown>;
+    if (
+      Object.keys(input).length !== 2 ||
+      input.action !== "approve" ||
+      typeof input.review !== "string" ||
+      !/^[0-9a-f]{64}$/.test(input.review)
+    )
+      return reply.code(400).send({ error: "Invalid request" });
+    const review = reviews.get(input.review);
+    if (
+      !review ||
+      review.binding !== binding(request) ||
+      review.expires <= now()
+    )
+      return reply.code(409).send({ error: "Review unavailable" });
+    if (ownerBusy())
+      return reply.code(503).send({
+        kind: "not-sent",
+        error: "Owner channel busy; no command sent",
+      });
+    reviews.delete(input.review);
+    let initiated = false;
+    ownerSequenceActive = true;
+    try {
+      const scope = await channel.readApprovalScope();
+      const revision = await channel.readRevision();
+      if (
+        !(await authenticated(request)) ||
+        binding(request) !== review.binding
+      )
+        return reply.code(401).send({ error: "Login required" });
+      if (
+        review.expires <= now() ||
+        BigInt(review.approvalExpiry) <= BigInt(Math.floor(now() / 1000)) ||
+        scope.digest !== review.scopeDigest ||
+        scope.proposalDigest !== review.proposalDigest ||
+        revision.revision !== review.revision
+      )
+        return reply.code(409).send({ error: "Review changed" });
+      // No asynchronous work may intervene between this check and dispatch.
+      if (!channel.canSend?.())
+        return reply
+          .code(503)
+          .send({ error: "Owner channel busy; no command sent" });
+      if (channel.historyVersion && (!channel.pairing || !scope.owner))
+        throw new Error("Original owner binding unavailable");
+      const command = prepareLocalOwnerCommand(
+        channel.scope,
+        {
+          action: "approve",
+          expected_revision: BigInt(review.revision),
+          decision_id: randomBytes(32).toString("hex"),
+          expires_at: BigInt(review.approvalExpiry),
+          proposal_digest: review.proposalDigest,
+          scope_digest: review.scopeDigest,
+        },
+        undefined,
+        channel.pairing && {
+          ...channel.pairing,
+          ...(channel.historyVersion
+            ? {
+                historyVersion: channel.historyVersion,
+                actorDigest: ownerIdentityDigest(scope.owner!),
+              }
+            : {}),
+        },
+      );
+      const token = beginOwnerCommand(
+        request.session.sessionStoreId,
+        request.session.sessionId,
+        command,
+        review.expires,
+      );
+      const pending = dispatchOwnerCommand(token, (prepared) => {
+        initiated = true;
+        return observeDispatch(
+          command,
+          channel.sendCommand!(prepared),
+          channel,
+        );
+      });
+      const result = await pending;
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      return JSON.parse(
+        JSON.stringify(result, (_key, value: unknown) =>
+          typeof value === "bigint" ? value.toString() : value,
+        ),
+      );
+    } catch {
+      return reply
+        .code(503)
+        .send(
+          initiated
+            ? { kind: "unknown", error: "Approval outcome unknown" }
+            : { kind: "not-sent", error: "Approval was not sent" },
+        );
+    } finally {
+      ownerSequenceActive = false;
+    }
+  });
+  app.post("/api/kernel/owner-replay", async (request, reply) => {
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    const channel = options.kernelOwner;
+    const body = request.body;
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return reply.code(400).send({ error: "Invalid request" });
+    const input = body as Record<string, unknown>;
+    if (
+      Object.keys(input).length !== 1 ||
+      typeof input.commandId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+        input.commandId,
+      )
+    )
+      return reply.code(400).send({ error: "Invalid request" });
+    if (pendingReceipts.has(input.commandId))
+      return reply
+        .code(503)
+        .send({ error: "Verified outcome awaiting local persistence" });
+    let recovering = false;
+    try {
+      const row = db
+        .prepare(
+          "SELECT * FROM owner_commands WHERE command_id = ? AND outcome = 'unknown'",
+        )
+        .get(input.commandId) as unknown as DispositionRow | undefined;
+      const original = row && dispositionCommand(row, channel);
+      if (original && channel?.readDisposition) {
+        if (ownerBusy() || !channel.canSend?.())
+          return reply.code(503).send({
+            error: "Owner channel busy; disposition check not sent",
+          });
+        const token = beginOwnerReplay(
+          request.session.sessionStoreId,
+          request.session.sessionId,
+          original,
+        );
+        recovering = ownerSequenceActive = true;
+        const pending = dispatchOwnerCommand(token, (command) => {
+          const observed = channel.readDisposition!(command).then((result) => {
+            persistReceipt(command, result);
+            return result;
+          });
+          void observed.catch(() => {});
+          return observed;
+        });
+        const result = await pending;
+        if (!(await authenticated(request)))
+          return reply.code(401).send({ error: "Login required" });
+        return JSON.parse(
+          JSON.stringify(result, (_key, value: unknown) =>
+            typeof value === "bigint" ? value.toString() : value,
+          ),
+        );
+      }
+    } catch {
+      return reply
+        .code(503)
+        .send({ error: "Original outcome remains unknown" });
+    } finally {
+      if (recovering) ownerSequenceActive = false;
+    }
+    const command = replayable.get(input.commandId);
+    if (
+      !command ||
+      !channel?.approvalSupported ||
+      !channel.canReplay?.(command) ||
+      !channel.replayCommand
+    ) {
+      replayable.delete(input.commandId);
+      return reply
+        .code(409)
+        .send({ error: "Original owner channel unavailable" });
+    }
+    if (ownerBusy() || !channel.canSend?.())
+      return reply
+        .code(503)
+        .send({ error: "Owner channel busy; receipt check not sent" });
+    ownerSequenceActive = true;
+    try {
+      const token = beginOwnerReplay(
+        request.session.sessionStoreId,
+        request.session.sessionId,
+        command,
+      );
+      const pending = dispatchOwnerCommand(token, (prepared) => {
+        // Once initiation begins, a thrown error may still mean a send occurred.
+        replayable.delete(command.commandId);
+        return observeDispatch(
+          command,
+          channel.replayCommand!(prepared),
+          channel,
+        );
+      });
+      const result = await pending;
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      return JSON.parse(
+        JSON.stringify(result, (_key, value: unknown) =>
+          typeof value === "bigint" ? value.toString() : value,
+        ),
+      );
+    } catch {
+      return reply
+        .code(503)
+        .send({ error: "Original outcome remains unknown" });
+    } finally {
+      ownerSequenceActive = false;
+    }
+  });
+  app.post(
+    "/api/mi/inspect-empty",
+    { bodyLimit: 512 * 1024, onRequest: admitMiInspection },
+    async (request, reply) => {
+      const body = request.body;
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).length !== 1 ||
+        typeof (body as Record<string, unknown>).text !== "string"
+      )
+        return reply.code(400).send({ error: "Invalid request" });
+      const result = inspectEmptyMiSnapshot((body as { text: string }).text);
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      return result;
+    },
+  );
+  app.post(
+    "/api/mi/inspect-publication",
+    { bodyLimit: 1024 * 1024, onRequest: admitMiInspection },
+    async (request, reply) => {
+      const body = request.body;
+      if (!body || typeof body !== "object" || Array.isArray(body))
+        return reply.code(400).send({ error: "Invalid request" });
+      const input = body as Record<string, unknown>;
+      if (
+        !Object.hasOwn(input, "text") ||
+        !Object.hasOwn(input, "expected") ||
+        Object.keys(input).some(
+          (key) => !["text", "expected", "previous"].includes(key),
+        ) ||
+        typeof input.text !== "string"
+      )
+        return reply.code(400).send({ error: "Invalid request" });
+      const expected = input.expected as ExpectedMiReference;
+      const inspection = inspectMiPublication(input.text, expected);
+      let comparison: ReturnType<typeof compareMiPublications> | undefined;
+      if (input.previous !== undefined) {
+        if (
+          !input.previous ||
+          typeof input.previous !== "object" ||
+          Array.isArray(input.previous)
+        )
+          return reply.code(400).send({ error: "Invalid request" });
+        const previous = input.previous as Record<string, unknown>;
+        if (
+          Object.keys(previous).length !== 2 ||
+          typeof previous.text !== "string" ||
+          !Object.hasOwn(previous, "expected")
+        )
+          return reply.code(400).send({ error: "Invalid request" });
+        comparison = compareMiPublications(
+          previous.text,
+          previous.expected as ExpectedMiReference,
+          input.text,
+          expected,
+        );
+      }
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      if (
+        inspection.status !== "checked" ||
+        (comparison &&
+          (comparison.status === "rejected" ||
+            comparison.status === "resync-required"))
+      )
+        return {
+          status:
+            comparison?.status === "resync-required"
+              ? "resync-required"
+              : "rejected",
+        };
+      return { ...inspection, comparison: comparison?.status ?? "unavailable" };
+    },
+  );
+  app.post("/api/kernel/snapshot", async (request, reply) => {
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    const status = snapshotStatus();
+    if (status !== "ready") return { status };
+    if (
+      !request.body ||
+      typeof request.body !== "object" ||
+      Array.isArray(request.body)
+    )
+      return reply.code(400).send({ error: "Invalid request" });
+    const input = request.body as Record<string, unknown>;
+    let selection:
+      { page: number; epoch: string; sequence: string } | undefined;
+    if (Object.keys(input).length !== 0) {
+      if (
+        Object.keys(input).length !== 3 ||
+        typeof input.page !== "number" ||
+        !Number.isSafeInteger(input.page) ||
+        input.page < 0 ||
+        input.page > 1000000 ||
+        typeof input.epoch !== "string" ||
+        !/^[0-9a-f]{32}$/.test(input.epoch) ||
+        typeof input.sequence !== "string" ||
+        !/^(0|[1-9][0-9]{0,18})$/.test(input.sequence)
+      )
+        return reply.code(400).send({ error: "Invalid request" });
+      selection = {
+        page: input.page,
+        epoch: input.epoch,
+        sequence: input.sequence,
+      };
+    }
+    const key = JSON.stringify([sessionKey(request), selection ?? null]);
+    if (
+      snapshotRead
+        ? snapshotRead.key !== key ||
+          snapshotRead.waiters.size >= KERNEL_READ_LIMIT
+        : ownerBusy() || readsPending()
+    )
+      return { status: "busy" };
+    if (!liveResponse(reply)) return reply;
+    if (!snapshotRead) {
+      // Either admit now or return busy. The exchange has its own deadline
+      // and drains independently of HTTP waiters, even if all leave.
+      const entry = { key, waiters: new Set<SnapshotWaiter>() };
+      snapshotRead = entry;
+      const finish = (result: SnapshotResult) => {
+        snapshotRead = undefined;
+        for (const send of entry.waiters) send(result);
+        entry.waiters.clear();
+      };
+      kernelRead = runKernelRead(() =>
+        options.kernelOwner!.readSnapshot!(selection),
+      ).then(
+        (snapshot) => finish({ status: "observed", snapshot }),
+        (error) =>
+          finish({
+            status:
+              error instanceof SnapshotChanged
+                ? "resync-required"
+                : error instanceof KernelReadBusy
+                  ? "busy"
+                  : "read-unavailable",
+          }),
+      );
+    }
+    const { waiters } = snapshotRead;
+    let send!: (result: SnapshotResult | null) => void;
+    const promise = new Promise<SnapshotResult | null>((resolve) => {
+      send = resolve;
+    });
+    const detach = () => {
+      waiters.delete(send);
+      send(null);
+    };
+    waiters.add(send);
+    reply.raw.once("close", detach);
+    const result = await promise;
+    reply.raw.off("close", detach);
+    if (!result || !liveResponse(reply)) return reply;
+    const authorized = await authenticated(request);
+    if (!liveResponse(reply)) return reply;
+    if (!authorized) return reply.code(401).send({ error: "Login required" });
+    const current = snapshotStatus();
+    return current === "ready" ? result : { status: current };
   });
   await app.register(fastifyStatic, {
     root: resolve(options.staticDirectory ?? "dist"),

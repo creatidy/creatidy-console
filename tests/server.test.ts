@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -10,10 +11,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { request as httpRequest } from "node:http";
 import { spawnSync } from "node:child_process";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../server/app.ts";
 import { openState } from "../server/state.ts";
+import { prepareLocalOwnerCommand } from "../server/kernel-owner-v1.ts";
 import type { Session } from "fastify";
 
 const directories: string[] = [];
@@ -29,6 +33,7 @@ const password = "synthetic-owner-password";
 async function fixture(
   clock = () => Date.now(),
   kernelOwner?: import("../server/app.ts").AppOptions["kernelOwner"],
+  beforeListen?: (app: Awaited<ReturnType<typeof createApp>>) => void,
 ) {
   const dir = mkdtempSync(join(tmpdir(), "console-test-"));
   directories.push(dir);
@@ -53,8 +58,22 @@ async function fixture(
     staticDirectory: assets,
     origin,
     now: clock,
-    ...(kernelOwner ? { kernelOwner } : {}),
+    ...(kernelOwner
+      ? {
+          kernelOwner: {
+            ...kernelOwner,
+            get approvalSupported() {
+              return (
+                kernelOwner.approvalSupported ?? !!kernelOwner.readApprovalScope
+              );
+            },
+          },
+        }
+      : {}),
   });
+  beforeListen?.(app);
+  if (kernelOwner?.readSnapshot)
+    await app.listen({ host: "127.0.0.1", port: 0 });
   return { app, dir, assets };
 }
 
@@ -64,6 +83,2869 @@ afterEach(() => {
 });
 
 describe("authenticated application", () => {
+  it("does not interleave snapshot reads with approval revalidation or dispatch", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const readApprovalScope = vi.fn(async () => ({
+      digest: "b".repeat(64),
+      proposalDigest: "a".repeat(64),
+      text: "synthetic scope",
+    }));
+    const readSnapshot = vi.fn(async () => ({
+      scope: "program",
+      epoch: "a".repeat(32),
+      sequence: "0",
+      revision: null,
+      startPage: 0,
+      nextPage: null,
+      status: "absent",
+      history: "initial" as const,
+      counts: {},
+      workUnits: [],
+      attempts: [],
+      decisions: [],
+      correlations: [],
+      commandCoverage: { sampled: 0, total: 0, complete: true },
+    }));
+    const sendCommand = vi.fn(async () => ({ kind: "unknown" as const }));
+    const { app } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({
+        digest: "a".repeat(64),
+        text: "synthetic proposal",
+      }),
+      readApprovalScope,
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      readSnapshot,
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const post = (url: string, payload: object) =>
+        app.inject({ method: "POST", url, headers: auth, payload });
+      const reviewed = await post("/api/kernel/owner-review", {
+        expires_at: "3000000000",
+      });
+      expect(reviewed.statusCode).toBe(200);
+      readApprovalScope.mockImplementationOnce(async () => {
+        started();
+        await blocked;
+        return {
+          digest: "b".repeat(64),
+          proposalDigest: "a".repeat(64),
+          text: "synthetic scope",
+        };
+      });
+      const confirmation = post("/api/kernel/owner", {
+        action: "approve",
+        review: reviewed.json().review,
+      }).then((result) => result);
+      await entered;
+      expect((await post("/api/kernel/snapshot", {})).json()).toEqual({
+        status: "busy",
+      });
+      expect(readSnapshot).not.toHaveBeenCalled();
+      expect(sendCommand).not.toHaveBeenCalled();
+      release();
+      expect((await confirmation).json()).toEqual({ kind: "unknown" });
+      expect(sendCommand).toHaveBeenCalledOnce();
+      expect((await post("/api/kernel/snapshot", {})).json().status).toBe(
+        "observed",
+      );
+    } finally {
+      release();
+      await app.close();
+    }
+  });
+
+  it("exposes a complete login response to an ordinary HTTP client", async () => {
+    const { app } = await fixture();
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const address = app.server.address();
+      if (!address || typeof address === "string")
+        throw new Error("No local test port");
+      const result = await new Promise<{
+        status: number | undefined;
+        body: string;
+        cookies: string[] | undefined;
+      }>((resolve, reject) => {
+        const request = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: address.port,
+            path: "/api/login",
+            method: "POST",
+            headers,
+          },
+          (response) => {
+            const chunks: Buffer[] = [];
+            response.on("data", (chunk: Buffer) => chunks.push(chunk));
+            response.once("end", () =>
+              resolve({
+                status: response.statusCode,
+                body: Buffer.concat(chunks).toString("utf8"),
+                cookies: response.headers["set-cookie"],
+              }),
+            );
+            response.once("error", reject);
+          },
+        );
+        request.setTimeout(5000, () =>
+          request.destroy(new Error("HTTP timeout")),
+        );
+        request.once("error", reject);
+        request.end(JSON.stringify({ password }));
+      });
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.body)).toEqual({ ok: true });
+      const cookie = result.cookies?.[0]?.split(";")[0];
+      expect(cookie).toBeTruthy();
+      const session = await app.inject({
+        method: "GET",
+        url: "/api/session",
+        headers: { ...headers, cookie: cookie! },
+      });
+      expect(session.json().authenticated).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+  it("does not close the producer capability when a browser request aborts", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    let finished!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const completed = new Promise<void>((resolve) => {
+      finished = resolve;
+    });
+    const close = vi.fn();
+    const readSnapshot = vi.fn(
+      () =>
+        new Promise<{
+          scope: string;
+          epoch: string;
+          sequence: string;
+          revision: null;
+          startPage: number;
+          nextPage: number | null;
+          status: string;
+          history: "initial";
+          counts: Record<string, never>;
+          workUnits: never[];
+          attempts: never[];
+          decisions: never[];
+          correlations: never[];
+          commandCoverage: {
+            sampled: number;
+            total: number;
+            complete: boolean;
+          };
+        }>((resolve) => {
+          release = () => {
+            resolve({
+              scope: "synthetic",
+              epoch: "a".repeat(32),
+              sequence: "0",
+              revision: null,
+              startPage: 0,
+              nextPage: null,
+              status: "absent",
+              history: "initial",
+              counts: {},
+              workUnits: [],
+              attempts: [],
+              decisions: [],
+              correlations: [],
+              commandCoverage: { sampled: 0, total: 0, complete: true },
+            });
+            finished();
+          };
+          started();
+        }),
+    );
+    let arrivals = 0;
+    let full!: () => void;
+    let socketClosed!: () => void;
+    let replacementArrived!: () => void;
+    const filled = new Promise<void>((resolve) => {
+      full = resolve;
+    });
+    const closed = new Promise<void>((resolve) => {
+      socketClosed = resolve;
+    });
+    const replaced = new Promise<void>((resolve) => {
+      replacementArrived = resolve;
+    });
+    const { app } = await fixture(
+      Date.now,
+      {
+        scope: "synthetic",
+        readProposal: async () => ({
+          digest: "a".repeat(64),
+          text: "synthetic",
+        }),
+        readSnapshot,
+        close,
+      },
+      (backend) => {
+        backend.addHook("preHandler", async (request, reply) => {
+          if (request.url !== "/api/kernel/snapshot") return;
+          if (++arrivals === 1) reply.raw.once("close", socketClosed);
+          if (arrivals === 16) setImmediate(full);
+          if (arrivals === 18) setImmediate(replacementArrived);
+        });
+      },
+    );
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const address = app.server.address();
+      if (!address || typeof address === "string")
+        throw new Error("No local test port");
+      let client!: ReturnType<typeof httpRequest>;
+      const pending = new Promise<Error>((resolve) => {
+        client = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: address.port,
+            path: "/api/kernel/snapshot",
+            method: "POST",
+            headers: { ...headers, cookie },
+          },
+          (response) => {
+            response.resume();
+            resolve(new Error(`Unexpected HTTP status ${response.statusCode}`));
+          },
+        );
+        client.once("error", resolve);
+        client.end("{}");
+      });
+      const early = await Promise.race([waiting.then(() => null), pending]);
+      if (early) throw early;
+      const read = () =>
+        app
+          .inject({
+            method: "POST",
+            url: "/api/kernel/snapshot",
+            headers: { ...headers, cookie },
+            payload: {},
+          })
+          .then((response) => response.json().status);
+      const survivors = Array.from({ length: 15 }, read);
+      await filled;
+      const excess = read();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const reply = await Promise.race([
+        excess,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve("queued"), 250);
+        }),
+      ]);
+      clearTimeout(timer);
+      expect.soft(reply).toBe("busy");
+      client.destroy();
+      await closed;
+      const result = await pending;
+      expect(result).toBeInstanceOf(Error);
+      expect(close).not.toHaveBeenCalled();
+      const replacement = read();
+      await replaced;
+      release();
+      await completed;
+      expect(await Promise.all([...survivors, replacement])).toEqual(
+        Array(16).fill("observed"),
+      );
+      expect(await excess).toBe("busy");
+      expect(readSnapshot).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      release?.();
+      await app.close();
+    }
+  });
+  it("protects offline MI publication inspection and retained-file comparison", async () => {
+    const { app } = await fixture();
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const payload = {
+      applicability: {
+        scope: "synthetic",
+        channel: null,
+        configuration: null,
+        source_ids: [],
+      },
+      observations: [],
+      statements: [],
+      notices: [],
+      uncertain_campaigns: [],
+    };
+    const frame = {
+      format_version: 1,
+      payload_schema: "mi.public-evidence-working/2",
+      produced_at: "2026-01-01T00:00:00Z",
+      scope: "synthetic",
+      members: [],
+      sources: [],
+      payload: JSON.stringify(payload),
+    };
+    const artifact = JSON.stringify(frame);
+    const expected = {
+      format_version: 1,
+      payload_schema: frame.payload_schema,
+      sha256: createHash("sha256").update(artifact).digest("hex"),
+    };
+    const snapshot = {
+      schema: "mi.operator-working/1",
+      product: "model-intelligence",
+      instance: "synthetic",
+      evaluated_at: "2026-01-01T00:00:00Z",
+      capabilities: {
+        reads: ["status", "inspect", "export"],
+        commands: [],
+        replay: false,
+      },
+      publication: {
+        state: "available",
+        reference: expected,
+        artifact,
+        diagnostics: [],
+      },
+      health: {
+        state: "missing",
+        sha256: null,
+        data: null,
+        correlation: "unavailable",
+      },
+      facts: {
+        latest: [],
+        future: [],
+        stale: [],
+        unknown_freshness: [],
+        notices: [],
+        uncertain_campaigns: [],
+        conflicts: [],
+        projection: { offers: [], models: [], surfaces: [], conflicts: [] },
+      },
+      history: {
+        scope: "retained-publication-cuts-only",
+        replay: false,
+        checkpoint: null,
+        relation: "initial",
+        evidence_added: [],
+        projection_changed: null,
+      },
+    };
+    const text = JSON.stringify(snapshot);
+    try {
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-publication",
+            headers,
+            payload: { text, expected },
+          })
+        ).statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-publication",
+            headers: { ...headers, origin: "https://attacker.example" },
+            payload: { text, expected },
+          })
+        ).statusCode,
+      ).toBe(403);
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const result = await app.inject({
+        method: "POST",
+        url: "/api/mi/inspect-publication",
+        headers: auth,
+        payload: { text, expected, previous: { text, expected } },
+      });
+      expect(result.json().status).toBe("checked");
+      expect(result.json().comparison).toBe("duplicate");
+      expect(result.json().history).toBe("unavailable");
+      expect(result.headers["cache-control"]).toContain("no-store");
+      const mismatch = await app.inject({
+        method: "POST",
+        url: "/api/mi/inspect-publication",
+        headers: auth,
+        payload: { text, expected: { ...expected, sha256: "0".repeat(64) } },
+      });
+      expect(mismatch.json()).toEqual({ status: "rejected" });
+      const changed = JSON.stringify({ ...snapshot, instance: "different" });
+      const resync = await app.inject({
+        method: "POST",
+        url: "/api/mi/inspect-publication",
+        headers: auth,
+        payload: { text: changed, expected, previous: { text, expected } },
+      });
+      expect(resync.json()).toEqual({ status: "resync-required" });
+      await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: auth,
+        payload: {},
+      });
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-publication",
+            headers: auth,
+            payload: { text, expected },
+          })
+        ).statusCode,
+      ).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+  it("requires a session and same origin for offline MI inspection", async () => {
+    const { app } = await fixture();
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const empty = {
+      schema: "mi.operator-working/1",
+      product: "model-intelligence",
+      instance: "synthetic-instance",
+      evaluated_at: "2026-11-13T00:00:00Z",
+      capabilities: {
+        reads: ["status", "inspect", "export"],
+        commands: [],
+        replay: false,
+      },
+      publication: {
+        state: "empty",
+        reference: null,
+        artifact: null,
+        diagnostics: [],
+      },
+      health: {
+        state: "missing",
+        sha256: null,
+        data: null,
+        correlation: "unavailable",
+      },
+      facts: {
+        latest: [],
+        future: [],
+        stale: [],
+        unknown_freshness: [],
+        notices: [],
+        uncertain_campaigns: [],
+        conflicts: [],
+        projection: { offers: [], models: [], surfaces: [], conflicts: [] },
+      },
+      history: {
+        scope: "retained-publication-cuts-only",
+        replay: false,
+        checkpoint: null,
+        relation: "unavailable",
+        evidence_added: [],
+        projection_changed: null,
+      },
+    };
+    const text = JSON.stringify(empty);
+    try {
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-empty",
+            headers,
+            payload: { text },
+          })
+        ).statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-empty",
+            headers: { ...headers, origin: "https://attacker.example" },
+            payload: { text },
+          })
+        ).statusCode,
+      ).toBe(403);
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const result = await app.inject({
+        method: "POST",
+        url: "/api/mi/inspect-empty",
+        headers: auth,
+        payload: { text },
+      });
+      expect(result.json()).toEqual({
+        status: "empty",
+        instance: "synthetic-instance",
+        evaluatedAt: "2026-11-13T00:00:00Z",
+        health: "missing",
+      });
+      expect(result.headers["cache-control"]).toContain("no-store");
+      for (const [state, status] of [
+        ["invalid", "producer-invalid"],
+        ["unsupported", "producer-unsupported"],
+      ] as const) {
+        const reported = await app.inject({
+          method: "POST",
+          url: "/api/mi/inspect-empty",
+          headers: auth,
+          payload: {
+            text: JSON.stringify({
+              ...empty,
+              publication: {
+                state,
+                reference: null,
+                artifact: null,
+                diagnostics: ["retained-publication-invalid-or-unreadable"],
+              },
+            }),
+          },
+        });
+        expect(reported.json()).toEqual({ status });
+      }
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-empty",
+            headers: auth,
+            payload: { text, extra: true },
+          })
+        ).statusCode,
+      ).toBe(400);
+      await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: auth,
+        payload: {},
+      });
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/mi/inspect-empty",
+            headers: auth,
+            payload: { text },
+          })
+        ).statusCode,
+      ).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+  it("isolates queued scope reads by session and does not queue a selected snapshot", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    let arrivals = 0;
+    let arrived!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const bothArrived = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const readSnapshot = vi.fn(async (selection?: { page: number }) => ({
+      scope: "program",
+      epoch: "a".repeat(32),
+      sequence: "0",
+      revision: null,
+      startPage: selection?.page ?? 0,
+      nextPage: null,
+      status: "absent",
+      history: "initial" as const,
+      counts: {},
+      workUnits: [],
+      attempts: [],
+      decisions: [],
+      correlations: [],
+      commandCoverage: { sampled: 0, total: 0, complete: true },
+    }));
+    const readApprovalScope = vi.fn(async () => ({
+      digest: "b".repeat(64),
+      proposalDigest: "a".repeat(64),
+      text: "synthetic scope",
+    }));
+    const url = "/api/kernel/approval-scope";
+    const { app } = await fixture(
+      () => Date.now(),
+      {
+        scope: "program",
+        readProposal: () =>
+          new Promise((resolve) => {
+            release = () =>
+              resolve({ digest: "a".repeat(64), text: "synthetic" });
+            started();
+          }),
+        readSnapshot,
+        readApprovalScope,
+        close: () => {},
+      },
+      (app) => {
+        app.addHook("preHandler", async (request) => {
+          if (request.url === url && ++arrivals === 3) setImmediate(arrived);
+        });
+      },
+    );
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const firstLogin = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const secondLogin = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const first = {
+        ...headers,
+        cookie: String(firstLogin.headers["set-cookie"]).split(";")[0]!,
+      };
+      const second = {
+        ...headers,
+        cookie: String(secondLogin.headers["set-cookie"]).split(";")[0]!,
+      };
+      const proposal = app.inject({
+        method: "GET",
+        url: "/api/kernel/owner",
+        headers: first,
+      });
+      await waiting;
+      const selection = { page: 10, epoch: "a".repeat(32), sequence: "0" };
+      const readPage = () =>
+        app.inject({
+          method: "POST",
+          url: "/api/kernel/snapshot",
+          headers: second,
+          payload: selection,
+        });
+      const contended = readPage();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve("queued"), 250);
+      });
+      const result = await Promise.race([
+        contended.then((response) => response.json().status as string),
+        deadline,
+      ]);
+      clearTimeout(timer);
+      expect.soft(result).toBe("busy");
+      const read = (requestHeaders: typeof first) =>
+        app.inject({ method: "GET", url, headers: requestHeaders });
+      const revoked = read(first);
+      const active = read(second);
+      const duplicate = read(second);
+      await bothArrived;
+      expect(readSnapshot).not.toHaveBeenCalled();
+      expect(readApprovalScope).not.toHaveBeenCalled();
+      await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: first,
+        payload: {},
+      });
+      release();
+      await contended;
+      expect((await proposal).statusCode).toBe(401);
+      expect((await revoked).statusCode).toBe(401);
+      const scope = (await active).json();
+      expect(scope.status).toBe("connected");
+      expect((await duplicate).json()).toEqual(scope);
+      expect(readApprovalScope).toHaveBeenCalledOnce();
+      expect((await readPage()).json()).toMatchObject({
+        status: "observed",
+        snapshot: { startPage: 10 },
+      });
+      expect(readSnapshot).toHaveBeenCalledExactlyOnceWith(selection);
+    } finally {
+      await app.close();
+    }
+  });
+  it.each(["connected", "revoked"])(
+    "rejects a contended initial snapshot and authenticates a retry when %s",
+    async (mode) => {
+      let release!: () => void;
+      let started!: () => void;
+      let snapshotArrived!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const arrived = new Promise<void>((resolve) => {
+        snapshotArrived = resolve;
+      });
+      const readSnapshot = vi.fn(async () => ({
+        scope: "program",
+        epoch: "a".repeat(32),
+        sequence: "0",
+        revision: null,
+        startPage: 0,
+        nextPage: null,
+        status: "absent",
+        history: "initial" as const,
+        counts: {},
+        workUnits: [],
+        attempts: [],
+        decisions: [],
+        correlations: [],
+        commandCoverage: { sampled: 0, total: 0, complete: true },
+      }));
+      const { app } = await fixture(
+        () => Date.now(),
+        {
+          scope: "program",
+          readProposal: () =>
+            new Promise((resolve) => {
+              release = () =>
+                resolve({ digest: "a".repeat(64), text: "synthetic" });
+              started();
+            }),
+          readSnapshot,
+          close: () => {},
+        },
+        (app) => {
+          app.addHook("onRequest", async (request) => {
+            if (request.url === "/api/kernel/snapshot") snapshotArrived();
+          });
+        },
+      );
+      try {
+        await app.inject({
+          method: "POST",
+          url: "/api/bootstrap",
+          headers,
+          payload: { token, password },
+        });
+        const login = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+        const auth = { ...headers, cookie };
+        const proposal = app.inject({
+          method: "GET",
+          url: "/api/kernel/owner",
+          headers: auth,
+        });
+        await waiting;
+        const read = () =>
+          app.inject({
+            method: "POST",
+            url: "/api/kernel/snapshot",
+            headers: auth,
+            payload: {},
+          });
+        const snapshot = read();
+        await arrived;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const deadline = new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve("queued"), 250);
+        });
+        const result = await Promise.race([
+          snapshot.then((response) => response.json().status as string),
+          deadline,
+        ]);
+        clearTimeout(timer);
+        expect.soft(result).toBe("busy");
+        expect(readSnapshot).not.toHaveBeenCalled();
+        if (mode === "revoked") {
+          await app.inject({
+            method: "POST",
+            url: "/api/logout",
+            headers: auth,
+            payload: {},
+          });
+        }
+        release();
+        await snapshot;
+        if (mode === "connected") {
+          expect((await proposal).json().status).toBe("connected");
+          expect((await read()).json().status).toBe("observed");
+          expect(readSnapshot).toHaveBeenCalledOnce();
+        } else {
+          expect((await proposal).statusCode).toBe(401);
+          expect((await read()).statusCode).toBe(401);
+          expect(readSnapshot).not.toHaveBeenCalled();
+        }
+      } finally {
+        await app.close();
+      }
+    },
+  );
+  it.each([
+    ["snapshot", "abandoned"],
+    ["approval-scope", "abandoned"],
+    ["approval-scope", "expired"],
+    ["approval-scope", "live coalesced waiter"],
+  ] as const)(
+    "admits no deferred %s without a live waiter (%s)",
+    async (operation, mode) => {
+      let release!: () => void;
+      let entered!: () => void;
+      let arrived!: () => void;
+      let closed!: () => void;
+      const proposalEntered = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const snapshotArrived = new Promise<void>((resolve) => {
+        arrived = resolve;
+      });
+      const snapshotClosed = new Promise<void>((resolve) => {
+        closed = resolve;
+      });
+      const readSnapshot = vi.fn(async () => {
+        throw new Error("Unexpected descriptor read");
+      });
+      const readApprovalScope = vi.fn(async () => ({
+        digest: "b".repeat(64),
+        proposalDigest: "a".repeat(64),
+        text: "synthetic scope",
+      }));
+      const path = `/api/kernel/${operation}`;
+      let arrivals = 0;
+      let secondArrived!: () => void;
+      const secondArrival = new Promise<void>((resolve) => {
+        secondArrived = resolve;
+      });
+      let elapsed = 0;
+      const monotonic = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => elapsed);
+      const { app } = await fixture(
+        Date.now,
+        {
+          scope: "synthetic",
+          readProposal: () =>
+            new Promise((resolve) => {
+              release = () =>
+                resolve({ digest: "a".repeat(64), text: "synthetic" });
+              entered();
+            }),
+          readSnapshot,
+          readApprovalScope,
+          approvalSupported: false,
+          approvalScopeSupported: true,
+          close: () => {},
+        },
+        (backend) => {
+          backend.addHook("preHandler", async (request, reply) => {
+            if (request.url !== path) return;
+            if (++arrivals === 1) {
+              reply.raw.once("close", closed);
+              setImmediate(arrived);
+            } else setImmediate(secondArrived);
+          });
+        },
+      );
+      try {
+        await app.inject({
+          method: "POST",
+          url: "/api/bootstrap",
+          headers,
+          payload: { token, password },
+        });
+        const login = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        const auth = {
+          ...headers,
+          cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+        };
+        const proposal = app.inject({
+          method: "GET",
+          url: "/api/kernel/owner",
+          headers: auth,
+        });
+        await proposalEntered;
+        const address = app.server.address();
+        if (!address || typeof address === "string")
+          throw new Error("No local test port");
+        const post = operation === "snapshot";
+        const client = httpRequest({
+          hostname: "127.0.0.1",
+          port: address.port,
+          path,
+          method: post ? "POST" : "GET",
+          headers: post ? auth : { host: auth.host, cookie: auth.cookie },
+        });
+        const status = new Promise<number>((resolve) => {
+          client.on("error", () => resolve(0));
+          client.on("response", (response) => {
+            response.resume();
+            resolve(response.statusCode ?? 0);
+          });
+        });
+        client.end(post ? "{}" : undefined);
+        await snapshotArrived;
+        const survivor =
+          mode === "live coalesced waiter"
+            ? app.inject({ method: "GET", url: path, headers: auth })
+            : null;
+        if (survivor) await secondArrival;
+        if (mode === "expired") elapsed += 4001;
+        else {
+          client.destroy();
+          await snapshotClosed;
+        }
+        release();
+        expect((await proposal).json().status).toBe("connected");
+        expect([mode === "expired" ? 503 : 0, post ? 200 : -1]).toContain(
+          await status,
+        );
+        if (survivor) expect((await survivor).json().status).toBe("connected");
+        expect(readSnapshot).not.toHaveBeenCalled();
+        expect(readApprovalScope).toHaveBeenCalledTimes(survivor ? 1 : 0);
+      } finally {
+        monotonic.mockRestore();
+        release?.();
+        await app.close();
+      }
+    },
+  );
+  it.each(["closed", "revoked"])(
+    "protects held snapshots and distinguishes busy, closure and logout (%s)",
+    async (mode) => {
+      let release!: (value: {
+        scope: string;
+        epoch: string;
+        sequence: string;
+        revision: string | null;
+        startPage: number;
+        nextPage: number | null;
+        status: string;
+        history: "initial" | "continuous" | "gap" | "unknown";
+        counts: Record<string, { sampled: number; total: number }>;
+        workUnits: ((string | null)[] | null)[];
+        attempts: ((string | null)[] | null)[];
+        decisions: import("../server/kernel-owner-transport.ts").KernelDecision[];
+        correlations: import("../server/kernel-owner-transport.ts").KernelCorrelation[];
+        commandCoverage: { sampled: number; total: number; complete: boolean };
+      }) => void;
+      let started!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const readSnapshot = vi.fn(
+        () =>
+          new Promise<Parameters<typeof release>[0]>((resolve) => {
+            release = resolve;
+            started();
+          }),
+      );
+      let snapshotAvailable = true;
+      const readProposal = vi.fn(async () => ({
+        digest: "a".repeat(64),
+        text: "synthetic",
+      }));
+      const { app } = await fixture(() => Date.now(), {
+        scope: "program",
+        readProposal,
+        readSnapshot,
+        snapshotAvailable: () => snapshotAvailable,
+        close: () => {},
+      });
+      try {
+        expect(
+          (
+            await app.inject({
+              method: "POST",
+              url: "/api/kernel/snapshot",
+              headers,
+              payload: {},
+            })
+          ).statusCode,
+        ).toBe(401);
+        expect(
+          (
+            await app.inject({
+              method: "POST",
+              url: "/api/kernel/snapshot",
+              headers: { ...headers, origin: "https://attacker.example" },
+              payload: {},
+            })
+          ).statusCode,
+        ).toBe(403);
+        expect(readSnapshot).not.toHaveBeenCalled();
+        await app.inject({
+          method: "POST",
+          url: "/api/bootstrap",
+          headers,
+          payload: { token, password },
+        });
+        const login = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+        const auth = { ...headers, cookie };
+        for (const payload of [
+          { page: -1, epoch: "a".repeat(32), sequence: "1" },
+          { page: 1, epoch: "a".repeat(32), sequence: "01" },
+          { page: 1, epoch: "a".repeat(32), sequence: "1", extra: true },
+        ]) {
+          expect(
+            (
+              await app.inject({
+                method: "POST",
+                url: "/api/kernel/snapshot",
+                headers: auth,
+                payload,
+              })
+            ).statusCode,
+          ).toBe(400);
+        }
+        expect(readSnapshot).not.toHaveBeenCalled();
+        const pending = app.inject({
+          method: "POST",
+          url: "/api/kernel/snapshot",
+          headers: auth,
+          payload: {},
+        });
+        await waiting;
+        const second = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        const secondAuth = {
+          ...headers,
+          cookie: String(second.headers["set-cookie"]).split(";")[0]!,
+        };
+        const loadProposal = () =>
+          app.inject({
+            method: "GET",
+            url: "/api/kernel/owner",
+            headers: secondAuth,
+          });
+        const firstProposal = loadProposal();
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        const busy = await Promise.race([
+          firstProposal.then((response) => response.statusCode),
+          new Promise<number>((resolve) => {
+            deadline = setTimeout(() => resolve(0), 250);
+          }),
+        ]);
+        clearTimeout(deadline);
+        expect.soft(busy).toBe(503);
+        expect(readProposal).not.toHaveBeenCalled();
+        const check = () =>
+          app.inject({
+            method: "GET",
+            url: "/api/kernel/session-check",
+            headers: secondAuth,
+          });
+        expect((await check()).json()).toEqual({
+          authenticated: true,
+          snapshotStatus: "ready",
+        });
+        snapshotAvailable = false;
+        const closed = await check();
+        expect(closed.json()).toEqual({
+          authenticated: true,
+          snapshotStatus: "disconnected",
+        });
+        expect(closed.headers["set-cookie"]).toBeUndefined();
+        expect(readSnapshot).toHaveBeenCalledOnce();
+        expect
+          .soft(
+            (
+              await app.inject({
+                method: "POST",
+                url: "/api/kernel/snapshot",
+                headers: secondAuth,
+                payload: {},
+              })
+            ).json().status,
+          )
+          .toBe("disconnected");
+        if (mode === "revoked")
+          await app.inject({
+            method: "POST",
+            url: "/api/logout",
+            headers: auth,
+            payload: {},
+          });
+        release({
+          scope: "synthetic-private-scope",
+          epoch: "a".repeat(32),
+          sequence: "0",
+          revision: null,
+          startPage: 0,
+          nextPage: null,
+          status: "absent",
+          history: "initial",
+          counts: {},
+          workUnits: [],
+          attempts: [],
+          decisions: [],
+          correlations: [],
+          commandCoverage: { sampled: 0, total: 0, complete: true },
+        });
+        const result = await pending;
+        await firstProposal;
+        if (mode === "revoked") expect(result.statusCode).toBe(401);
+        else expect(result.json()).toEqual({ status: "disconnected" });
+        expect(result.body).not.toContain("synthetic-private-scope");
+        expect((await loadProposal()).json().status).toBe("connected");
+      } finally {
+        await app.close();
+      }
+    },
+  );
+  it.each([
+    "before confirmation",
+    "during revalidation",
+    "after initiation",
+  ] as const)("distinguishes disconnect %s", async (phase) => {
+    let confirming = false;
+    const sent = phase === "after initiation";
+    const sendCommand = vi.fn(async () => {
+      throw new Error("Disconnected during send");
+    });
+    const { app, dir } = await fixture(Date.now, {
+      scope: "program",
+      get approvalSupported() {
+        return !(confirming && phase === "before confirmation");
+      },
+      readProposal: async () => ({
+        text: "proposal",
+        digest: "a".repeat(64),
+      }),
+      readApprovalScope: async () => {
+        if (confirming && phase === "during revalidation")
+          throw new Error("Disconnected during scope read");
+        return {
+          text: "scope",
+          digest: "b".repeat(64),
+          proposalDigest: "a".repeat(64),
+        };
+      },
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/bootstrap",
+            headers,
+            payload: { token, password },
+          })
+        ).statusCode,
+      ).toBe(200);
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const review = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-review",
+        headers: auth,
+        payload: { expires_at: String(Math.floor(Date.now() / 1000) + 120) },
+      });
+      expect(review.statusCode).toBe(200);
+      confirming = true;
+      const result = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner",
+        headers: auth,
+        payload: { action: "approve", review: review.json().review },
+      });
+      expect(result.statusCode).toBe(503);
+      expect(result.json()).toMatchObject({
+        kind: sent ? "unknown" : "not-sent",
+      });
+      expect(sendCommand).toHaveBeenCalledTimes(sent ? 1 : 0);
+      const db = new DatabaseSync(join(dir, "console.sqlite"));
+      try {
+        expect(db.prepare("SELECT outcome FROM owner_commands").all()).toEqual(
+          sent ? [{ outcome: "unknown" }] : [],
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ["admission", "backward", 2, -1000],
+    ["dispatch", "backward", 4, -1000],
+    ["admission", "expiry then recovery", 2, 31 * 60_000],
+    ["dispatch", "expiry then recovery", 4, 31 * 60_000],
+    ["admission", "confirmation expiry", 2, 60_000],
+    ["dispatch", "confirmation expiry", 4, 60_000],
+  ] as const)(
+    "refuses approval at final %s with %s",
+    async (_phase, scenario, finalSample, jump) => {
+      const confirmationOnly = scenario === "confirmation expiry";
+      let time = Date.now();
+      let samplesUntilJump = 0;
+      let jumps = 0;
+      const clock = () => {
+        if (samplesUntilJump > 0 && --samplesUntilJump === 0) {
+          jumps++;
+          if (confirmationOnly) return (time += jump);
+          return time + jump;
+        }
+        return time;
+      };
+      const sendCommand = vi.fn();
+      const { app, dir, assets } = await fixture(clock, {
+        scope: "program",
+        readProposal: async () => ({
+          digest: "a".repeat(64),
+          text: "proposal",
+        }),
+        readApprovalScope: async () => ({
+          digest: "b".repeat(64),
+          proposalDigest: "a".repeat(64),
+          text: "scope",
+        }),
+        readRevision: async () => ({ revision: "-1", status: "absent" }),
+        canSend: () => {
+          samplesUntilJump = finalSample;
+          return true;
+        },
+        sendCommand,
+        close: () => {},
+      });
+      let cookie: string;
+      const check = (backend: typeof app) =>
+        backend.inject({
+          method: "GET",
+          url: "/api/kernel/session-check",
+          headers: { ...headers, cookie },
+        });
+      try {
+        const bootstrap = await app.inject({
+          method: "POST",
+          url: "/api/bootstrap",
+          headers,
+          payload: { token, password },
+        });
+        expect(bootstrap.statusCode).toBe(200);
+        const login = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        expect(login.statusCode).toBe(200);
+        cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+        expect((await check(app)).statusCode).toBe(200);
+        // Seed outstanding synthetic setup authority alongside the session so
+        // the same committed revocation must remove both, not just fence approval.
+        const db = new DatabaseSync(join(dir, "console.sqlite"));
+        try {
+          db.prepare("INSERT INTO settings VALUES ('bootstrap', ?)").run(
+            JSON.stringify({
+              digest: createHash("sha256").update(token).digest("hex"),
+              expires: time + 120_000,
+            }),
+          );
+          const review = await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner-review",
+            headers: { ...headers, cookie },
+            payload: { expires_at: String(Math.floor(time / 1000) + 120) },
+          });
+          expect(review.statusCode).toBe(200);
+          const result = await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: { ...headers, cookie },
+            payload: { action: "approve", review: review.json().review },
+          });
+          expect(result.statusCode).toBe(503);
+          expect(jumps).toBe(1);
+          expect(sendCommand).not.toHaveBeenCalled();
+          expect(
+            db.prepare("SELECT command_id FROM owner_commands").all(),
+          ).toEqual([]);
+          time += 1000;
+          expect((await check(app)).statusCode).toBe(
+            confirmationOnly ? 200 : 401,
+          );
+          const setup = db
+            .prepare("SELECT value FROM settings WHERE name = 'bootstrap'")
+            .get();
+          expect(setup !== undefined).toBe(confirmationOnly);
+        } finally {
+          db.close();
+        }
+      } finally {
+        await app.close();
+      }
+      const restarted = await createApp({
+        stateDirectory: dir,
+        staticDirectory: assets,
+        origin,
+        now: clock,
+      });
+      try {
+        expect((await check(restarted)).statusCode).toBe(
+          confirmationOnly ? 200 : 401,
+        );
+        const db = new DatabaseSync(join(dir, "console.sqlite"));
+        try {
+          const setup = db
+            .prepare("SELECT value FROM settings WHERE name = 'bootstrap'")
+            .get();
+          expect(setup !== undefined).toBe(confirmationOnly);
+        } finally {
+          db.close();
+        }
+      } finally {
+        await restarted.close();
+      }
+    },
+  );
+
+  it("recovers only the paired exact original over the read-only route after restart", async () => {
+    const time = Date.now();
+    const pairing = { producer: "kernel", recipient: "console" };
+    let sent: ReturnType<typeof prepareLocalOwnerCommand> | undefined;
+    const { app, dir, assets } = await fixture(() => time, {
+      scope: "program",
+      pairing,
+      historyVersion: 2,
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => ({
+        digest: "b".repeat(64),
+        proposalDigest: "a".repeat(64),
+        owner: "actor",
+        text: "scope",
+      }),
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => true,
+      sendCommand: async (command) => {
+        sent = command;
+        return { kind: "unknown" };
+      },
+      close: () => {},
+    });
+    const bootstrap = await app.inject({
+      method: "POST",
+      url: "/api/bootstrap",
+      headers,
+      payload: { token, password },
+    });
+    expect(bootstrap.statusCode).toBe(200);
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      headers,
+      payload: { password },
+    });
+    expect(login.statusCode).toBe(200);
+    const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+    const auth = { ...headers, cookie };
+    try {
+      const review = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-review",
+        headers: auth,
+        payload: { expires_at: String(Math.floor(time / 1000) + 1) },
+      });
+      expect(review.statusCode).toBe(200);
+      const submit = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner",
+        headers: auth,
+        payload: { action: "approve", review: review.json().review },
+      });
+      expect(submit.json()).toEqual({ kind: "unknown" });
+      expect(sent?.binding).toMatchObject({
+        ...pairing,
+        historyVersion: 2,
+        actorDigest: createHash("sha256").update('"actor"').digest("hex"),
+      });
+    } finally {
+      await app.close();
+    }
+    const sendCommand = vi.fn();
+    const readDisposition = vi.fn(
+      async (command: ReturnType<typeof prepareLocalOwnerCommand>) => {
+        expect(command.frame()).toEqual(sent!.frame());
+        expect(command.binding).toEqual(sent!.binding);
+        return { kind: "terminal-refusal", reason: "stale-revision" } as const;
+      },
+    );
+    const replacement = (recipient: string) =>
+      createApp({
+        stateDirectory: dir,
+        staticDirectory: assets,
+        origin,
+        now: () => time + 5000,
+        kernelOwner: {
+          scope: "program",
+          pairing: { ...pairing, recipient },
+          historyVersion: 2,
+          proposalSupported: false,
+          approvalSupported: false,
+          readProposal: async () => {
+            throw new Error("not supported");
+          },
+          canSend: () => true,
+          canReadDisposition: () => true,
+          readDisposition,
+          sendCommand,
+          close: () => {},
+        },
+      });
+    const request = {
+      method: "POST" as const,
+      url: "/api/kernel/owner-replay",
+      headers: auth,
+      payload: { commandId: sent!.commandId },
+    };
+    const wrong = await replacement("wrong");
+    try {
+      expect((await wrong.inject(request)).statusCode).toBe(409);
+      expect(readDisposition).not.toHaveBeenCalled();
+    } finally {
+      await wrong.close();
+    }
+    const recovered = await replacement(pairing.recipient);
+    try {
+      expect(
+        (
+          await recovered.inject({
+            ...request,
+            headers: { ...auth, origin: "https://other.test" },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect((await recovered.inject({ ...request, headers })).statusCode).toBe(
+        401,
+      );
+      const journal = () =>
+        recovered.inject({
+          method: "GET",
+          url: "/api/kernel/owner-journal",
+          headers: auth,
+        });
+      expect((await journal()).json().commands[0]).toMatchObject({
+        ...pairing,
+        outcome: "unknown",
+        canRecover: true,
+        canReplay: false,
+      });
+      expect((await recovered.inject(request)).json()).toEqual({
+        kind: "terminal-refusal",
+        reason: "stale-revision",
+      });
+      expect((await journal()).json().commands[0]).toMatchObject({
+        outcome: "refused",
+        receipt: null,
+        canRecover: false,
+      });
+      expect((await recovered.inject(request)).statusCode).toBe(409);
+      expect(readDisposition).toHaveBeenCalledTimes(1);
+      expect(sendCommand).not.toHaveBeenCalled();
+    } finally {
+      await recovered.close();
+    }
+  });
+  it("retries a transient receipt persistence failure immediately without another command", async () => {
+    const statements = new WeakSet<StatementSync>();
+    let failures = 0;
+    let attempts = 0;
+    const prepare = DatabaseSync.prototype.prepare;
+    const run = StatementSync.prototype.run;
+    const prepareSpy = vi
+      .spyOn(DatabaseSync.prototype, "prepare")
+      .mockImplementation(function (this: DatabaseSync, sql: string) {
+        const statement = prepare.call(this, sql);
+        if (sql.startsWith("UPDATE owner_commands SET outcome = ?"))
+          statements.add(statement);
+        return statement;
+      });
+    const runSpy = vi
+      .spyOn(StatementSync.prototype, "run")
+      .mockImplementation(function (this: StatementSync, ...args) {
+        if (statements.has(this)) {
+          attempts++;
+          if (failures++ === 0)
+            throw new Error("synthetic transient write failure");
+        }
+        return run.apply(this, args);
+      });
+    const sendCommand = vi.fn(
+      async (command: ReturnType<typeof prepareLocalOwnerCommand>) => ({
+        kind: "historical-receipt-shape" as const,
+        action: "approve" as const,
+        status: "approved" as const,
+        settlement: null,
+        decision_id: String(command.request.decision_id),
+        spec_digest: "c".repeat(64),
+        expires_at: 2000000000n,
+      }),
+    );
+    const { app, dir } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => ({
+        digest: "b".repeat(64),
+        proposalDigest: "a".repeat(64),
+        text: "scope",
+      }),
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const review = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-review",
+        headers: auth,
+        payload: { expires_at: "2000000000" },
+      });
+      const submitted = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner",
+        headers: auth,
+        payload: { action: "approve", review: review.json().review },
+      });
+      expect(submitted.json().kind).toBe("historical-receipt-shape");
+      expect(attempts).toBe(2);
+      expect(sendCommand).toHaveBeenCalledTimes(1);
+      const state = openState(dir);
+      expect(
+        state.db.prepare("SELECT outcome FROM owner_commands").get()?.outcome,
+      ).toBe("historical");
+      state.db.close();
+    } finally {
+      runSpy.mockRestore();
+      prepareSpy.mockRestore();
+      await app.close();
+    }
+  });
+  it.each([
+    "submission-receipt",
+    "submission-unknown",
+    "replay-receipt",
+    "replay-unknown",
+  ] as const)(
+    "handles %s after dispatch transaction COMMIT fails",
+    async (scenario) => {
+      const replay = scenario.startsWith("replay");
+      const unknown = scenario.endsWith("unknown");
+      let original: ReturnType<typeof prepareLocalOwnerCommand> | undefined;
+      let armed = false;
+      let resolveResult!: (
+        result: import("../server/kernel-owner-v1.ts").OwnerObservation,
+      ) => void;
+      const delayed = new Promise<
+        import("../server/kernel-owner-v1.ts").OwnerObservation
+      >((resolve) => {
+        resolveResult = resolve;
+      });
+      const exec = DatabaseSync.prototype.exec;
+      const spy = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: DatabaseSync, sql: string) {
+          if (armed && sql === "COMMIT") {
+            armed = false;
+            throw new Error("synthetic commit failure");
+          }
+          return exec.call(this, sql);
+        });
+      const sendCommand = vi.fn(
+        (command: ReturnType<typeof prepareLocalOwnerCommand>) => {
+          original = command;
+          if (replay) return Promise.resolve({ kind: "unknown" as const });
+          armed = true;
+          return delayed;
+        },
+      );
+      const replayCommand = vi.fn(() => {
+        armed = true;
+        return delayed;
+      });
+      const { app } = await fixture(() => Date.now(), {
+        scope: "program",
+        readProposal: async () => ({
+          digest: "a".repeat(64),
+          text: "proposal",
+        }),
+        readApprovalScope: async () => ({
+          digest: "b".repeat(64),
+          proposalDigest: "a".repeat(64),
+          text: "scope",
+        }),
+        readRevision: async () => ({ revision: "-1", status: "absent" }),
+        canSend: () => true,
+        sendCommand,
+        canReplay: (command) => command === original,
+        replayCommand,
+        close: () => {},
+      });
+      try {
+        await app.inject({
+          method: "POST",
+          url: "/api/bootstrap",
+          headers,
+          payload: { token, password },
+        });
+        const login = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        const auth = {
+          ...headers,
+          cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+        };
+        const review = await app.inject({
+          method: "POST",
+          url: "/api/kernel/owner-review",
+          headers: auth,
+          payload: { expires_at: "2000000000" },
+        });
+        const submit = await app.inject({
+          method: "POST",
+          url: "/api/kernel/owner",
+          headers: auth,
+          payload: { action: "approve", review: review.json().review },
+        });
+        if (replay) {
+          expect(submit.json()).toEqual({ kind: "unknown" });
+          expect(
+            (
+              await app.inject({
+                method: "POST",
+                url: "/api/kernel/owner-replay",
+                headers: auth,
+                payload: { commandId: original!.commandId },
+              })
+            ).statusCode,
+          ).toBe(503);
+        } else expect(submit.statusCode).toBe(503);
+        resolveResult(
+          unknown
+            ? { kind: "unknown" }
+            : {
+                kind: "historical-receipt-shape",
+                action: "approve",
+                status: "approved",
+                settlement: null,
+                decision_id: String(original!.request.decision_id),
+                spec_digest: "c".repeat(64),
+                expires_at: 2000000000n,
+              },
+        );
+        await delayed;
+        const history = await app.inject({
+          method: "GET",
+          url: "/api/kernel/owner-journal",
+          headers: auth,
+        });
+        expect(history.json().commands[0]).toMatchObject({
+          outcome: unknown ? "unknown" : "historical",
+          canReplay: unknown,
+        });
+        expect(sendCommand).toHaveBeenCalledTimes(1);
+        expect(replayCommand).toHaveBeenCalledTimes(replay ? 1 : 0);
+      } finally {
+        spy.mockRestore();
+        await app.close();
+      }
+    },
+  );
+  it("does not infer approval capability from available methods", async () => {
+    const readApprovalScope = vi.fn(async () => ({
+      digest: "b".repeat(64),
+      proposalDigest: "a".repeat(64),
+      text: "scope",
+    }));
+    const sendCommand = vi.fn(async () => ({ kind: "unknown" as const }));
+    const { app } = await fixture(() => Date.now(), {
+      scope: "program",
+      approvalSupported: false,
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope,
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const owner = await app.inject({
+        method: "GET",
+        url: "/api/kernel/owner",
+        headers: auth,
+      });
+      expect(owner.json().actions).toEqual([]);
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: "/api/kernel/approval-scope",
+            headers: auth,
+          })
+        ).json(),
+      ).toEqual({ status: "unavailable" });
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner-review",
+            headers: auth,
+            payload: { expires_at: "2000000000" },
+          })
+        ).statusCode,
+      ).toBe(503);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: auth,
+            payload: { action: "approve", review: "a".repeat(64) },
+          })
+        ).statusCode,
+      ).toBe(503);
+      expect(readApprovalScope).not.toHaveBeenCalled();
+      expect(sendCommand).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+  it("rejects expired approval deadlines before review and before fresh submission", async () => {
+    let time = 1_900_000_000_999;
+    const sendCommand = vi.fn(async () => ({ kind: "unknown" as const }));
+    const { app, dir } = await fixture(() => time, {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => ({
+        digest: "b".repeat(64),
+        proposalDigest: "a".repeat(64),
+        text: "scope",
+      }),
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const review = (expires_at: string) =>
+        app.inject({
+          method: "POST",
+          url: "/api/kernel/owner-review",
+          headers: auth,
+          payload: { expires_at },
+        });
+      expect((await review("1900000000")).statusCode).toBe(409);
+      const valid = await review("1900000001");
+      expect(valid.statusCode).toBe(200);
+      time = 1_900_000_001_000;
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: auth,
+            payload: { action: "approve", review: valid.json().review },
+          })
+        ).statusCode,
+      ).toBe(409);
+      expect(sendCommand).not.toHaveBeenCalled();
+      const state = openState(dir, () => time);
+      expect(state.db.prepare("SELECT * FROM owner_commands").all()).toEqual(
+        [],
+      );
+      state.db.close();
+    } finally {
+      await app.close();
+    }
+  });
+  it.each(["submission", "replay"] as const)(
+    "retains a validated %s receipt across repeated local SQLite failures without resending",
+    async (path) => {
+      let original: ReturnType<typeof prepareLocalOwnerCommand> | undefined;
+      const receipt = (
+        command: ReturnType<typeof prepareLocalOwnerCommand>,
+      ) => ({
+        kind: "historical-receipt-shape" as const,
+        action: "approve" as const,
+        status: "approved" as const,
+        settlement: null,
+        decision_id: String(command.request.decision_id),
+        spec_digest: "c".repeat(64),
+        expires_at: 2000000000n,
+      });
+      const sendCommand = vi.fn(
+        async (command: ReturnType<typeof prepareLocalOwnerCommand>) => {
+          original = command;
+          return path === "replay"
+            ? { kind: "unknown" as const }
+            : receipt(command);
+        },
+      );
+      const replayCommand = vi.fn(
+        async (command: ReturnType<typeof prepareLocalOwnerCommand>) =>
+          receipt(command),
+      );
+      const { app, dir } = await fixture(() => Date.now(), {
+        scope: "program",
+        readProposal: async () => ({
+          digest: "a".repeat(64),
+          text: "proposal",
+        }),
+        readApprovalScope: async () => ({
+          digest: "b".repeat(64),
+          proposalDigest: "a".repeat(64),
+          text: "scope",
+        }),
+        readRevision: async () => ({ revision: "-1", status: "absent" }),
+        canSend: () => true,
+        sendCommand,
+        canReplay: (command) => command === original,
+        replayCommand,
+        close: () => {},
+      });
+      try {
+        await app.inject({
+          method: "POST",
+          url: "/api/bootstrap",
+          headers,
+          payload: { token, password },
+        });
+        const login = await app.inject({
+          method: "POST",
+          url: "/api/login",
+          headers,
+          payload: { password },
+        });
+        const auth = {
+          ...headers,
+          cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+        };
+        const review = await app.inject({
+          method: "POST",
+          url: "/api/kernel/owner-review",
+          headers: auth,
+          payload: { expires_at: "2000000000" },
+        });
+        const state = openState(dir);
+        const unrelated = prepareLocalOwnerCommand(
+          "other",
+          {
+            action: "stop",
+            expected_revision: 1,
+            reason: "synthetic",
+          },
+          () => "11111111-1111-4111-8111-111111111111",
+        );
+        state.db
+          .prepare(
+            "INSERT INTO owner_commands (command_id, scope, input, outcome, created) VALUES (?, ?, ?, 'unknown', ?)",
+          )
+          .run(unrelated.commandId, unrelated.scope, unrelated.frame(), 1);
+        const failWrites = () =>
+          state.db.exec(
+            "CREATE TRIGGER fail_receipt BEFORE UPDATE ON owner_commands BEGIN SELECT RAISE(FAIL, 'synthetic'); END",
+          );
+        if (path === "submission") failWrites();
+        const submit = await app.inject({
+          method: "POST",
+          url: "/api/kernel/owner",
+          headers: auth,
+          payload: { action: "approve", review: review.json().review },
+        });
+        if (path === "replay") {
+          expect(submit.json()).toEqual({ kind: "unknown" });
+          failWrites();
+          const replay = await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner-replay",
+            headers: auth,
+            payload: { commandId: original!.commandId },
+          });
+          expect(replay.statusCode).toBe(503);
+        } else expect(submit.statusCode).toBe(503);
+        for (let i = 0; i < 2; i++) {
+          const pending = await app.inject({
+            method: "GET",
+            url: "/api/kernel/owner-journal",
+            headers: auth,
+          });
+          expect(pending.statusCode).toBe(200);
+          expect(pending.json().commands[0]).toMatchObject({
+            outcome: "unknown",
+            receiptPending: true,
+            canReplay: false,
+          });
+          expect(pending.json().commands[1]).toMatchObject({
+            commandId: unrelated.commandId,
+            scope: "other",
+            outcome: "unknown",
+          });
+        }
+        expect(
+          state.db
+            .prepare(
+              "SELECT outcome FROM owner_commands WHERE scope = 'program'",
+            )
+            .get()?.outcome,
+        ).toBe("unknown");
+        state.db.exec("DROP TRIGGER fail_receipt");
+        const history = await app.inject({
+          method: "GET",
+          url: "/api/kernel/owner-journal",
+          headers: auth,
+        });
+        expect(history.json().commands[0]).toMatchObject({
+          outcome: "historical",
+          canReplay: false,
+          receipt: { decisionId: String(original!.request.decision_id) },
+        });
+        expect(sendCommand).toHaveBeenCalledTimes(1);
+        expect(replayCommand).toHaveBeenCalledTimes(path === "replay" ? 1 : 0);
+        expect(
+          state.db
+            .prepare(
+              "SELECT outcome FROM owner_commands WHERE scope = 'program'",
+            )
+            .get()?.outcome,
+        ).toBe("historical");
+        state.db.close();
+      } finally {
+        await app.close();
+      }
+    },
+  );
+  it("exposes retained scopes without a channel or proposal and never restores replay on restart", async () => {
+    const channel = {
+      scope: "scope-a",
+      readProposal: async () => {
+        throw new Error("disconnected");
+      },
+      close: () => {},
+    };
+    const { app, dir, assets } = await fixture(() => Date.now(), channel);
+    let restarted: Awaited<ReturnType<typeof createApp>> | undefined;
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const state = openState(dir);
+      const ids = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+      ];
+      for (const [index, scope] of ["scope-a", "scope-b"].entries()) {
+        const command = prepareLocalOwnerCommand(
+          scope,
+          {
+            action: "approve",
+            expected_revision: index ? 9007199254740993n : -1,
+            decision_id: index ? "<img src=x>" : "d".repeat(64),
+            expires_at: 9223372036854775807n,
+            proposal_digest: "a".repeat(64),
+            scope_digest: "b".repeat(64),
+          },
+          () => ids[index]!,
+        );
+        state.db
+          .prepare(
+            "INSERT INTO owner_commands (command_id, scope, input, outcome, receipt, created) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            command.commandId,
+            scope,
+            command.frame(),
+            index ? "historical" : "unknown",
+            index
+              ? JSON.stringify({
+                  kind: "historical-receipt-shape",
+                  action: "approve",
+                  status: "approved",
+                  settlement: null,
+                  decision_id: "<img src=x>",
+                  spec_digest: "c".repeat(64),
+                  expires_at: "9007199254740993",
+                  secret: "must-not-leak",
+                })
+              : null,
+            index,
+          );
+      }
+      state.db.close();
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: "/api/kernel/owner",
+            headers: auth,
+          })
+        ).json().status,
+      ).toBe("disconnected");
+      const disconnected = await app.inject({
+        method: "GET",
+        url: "/api/kernel/owner-journal",
+        headers: auth,
+      });
+      expect(disconnected.headers["cache-control"]).toBe("no-store");
+      expect(disconnected.json().commands).toEqual([
+        expect.objectContaining({
+          scope: "scope-b",
+          outcome: "historical",
+          approval: {
+            revision: "9007199254740993",
+            proposalDigest: "a".repeat(64),
+            scopeDigest: "b".repeat(64),
+            decisionId: "<img src=x>",
+            requestedExpiry: "9223372036854775807",
+          },
+          receipt: {
+            kind: "historical-receipt-shape",
+            action: "approve",
+            status: "approved",
+            settlement: null,
+            decisionId: "<img src=x>",
+            specDigest: "c".repeat(64),
+            effectiveExpiry: "9007199254740993",
+          },
+          canReplay: false,
+        }),
+        expect.objectContaining({
+          scope: "scope-a",
+          outcome: "unknown",
+          approval: {
+            revision: "-1",
+            proposalDigest: "a".repeat(64),
+            scopeDigest: "b".repeat(64),
+            decisionId: "d".repeat(64),
+            requestedExpiry: "9223372036854775807",
+          },
+          receipt: null,
+          canReplay: false,
+        }),
+      ]);
+      expect(disconnected.body).not.toContain("must-not-leak");
+      await app.close();
+      restarted = await createApp({
+        stateDirectory: dir,
+        staticDirectory: assets,
+        origin,
+      });
+      expect(
+        (
+          await restarted.inject({
+            method: "GET",
+            url: "/api/kernel/owner-journal",
+            headers,
+          })
+        ).statusCode,
+      ).toBe(401);
+      const history = await restarted.inject({
+        method: "GET",
+        url: "/api/kernel/owner-journal",
+        headers: auth,
+      });
+      expect(history.headers["cache-control"]).toBe("no-store");
+      expect(history.json().commands).toEqual(disconnected.json().commands);
+      expect(
+        (
+          await restarted.inject({
+            method: "POST",
+            url: "/api/kernel/owner-replay",
+            headers: auth,
+            payload: { commandId: ids[0] },
+          })
+        ).statusCode,
+      ).toBe(409);
+    } finally {
+      if (restarted) await restarted.close();
+      else await app.close();
+    }
+  });
+  it("does not journal or dispatch when the owner channel is busy before admission", async () => {
+    const sendCommand = vi.fn(async () => ({ kind: "unknown" as const }));
+    const { app, dir } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => ({
+        digest: "b".repeat(64),
+        proposalDigest: "a".repeat(64),
+        text: "scope",
+      }),
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => false,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const review = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-review",
+        headers: auth,
+        payload: { expires_at: "2000000000" },
+      });
+      expect(review.statusCode).toBe(200);
+      const result = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner",
+        headers: auth,
+        payload: { action: "approve", review: review.json().review },
+      });
+      expect(result.statusCode).toBe(503);
+      expect(result.json()).toEqual({
+        error: "Owner channel busy; no command sent",
+      });
+      expect(sendCommand).not.toHaveBeenCalled();
+      const state = openState(dir);
+      expect(
+        state.db.prepare("SELECT count(*) AS count FROM owner_commands").get()
+          ?.count,
+      ).toBe(0);
+      state.db.close();
+    } finally {
+      await app.close();
+    }
+  });
+  it("replays only an original unknown on the same in-memory capability", async () => {
+    let writable = true;
+    let failOnClock = 0;
+    let armFailure = 0;
+    let releaseReplay!: () => void;
+    let replayStarted!: () => void;
+    const replayHeld = new Promise<void>((resolve) => {
+      releaseReplay = resolve;
+    });
+    const replayReady = new Promise<void>((resolve) => {
+      replayStarted = resolve;
+    });
+    let original:
+      | ReturnType<
+          typeof import("../server/kernel-owner-v1.ts").prepareLocalOwnerCommand
+        >
+      | undefined;
+    const sendCommand = vi.fn(async (command: NonNullable<typeof original>) => {
+      original = command;
+      return { kind: "unknown" as const };
+    });
+    const replayCommand = vi.fn(
+      async (command: NonNullable<typeof original>) => {
+        expect(command).toBe(original);
+        replayStarted();
+        await replayHeld;
+        return {
+          kind: "historical-receipt-shape" as const,
+          action: "approve" as const,
+          status: "approved" as const,
+          settlement: null,
+          decision_id: String(command.request.decision_id),
+          spec_digest: "c".repeat(64),
+          expires_at: 2000000000n,
+        };
+      },
+    );
+    const channel = {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => ({
+        digest: "b".repeat(64),
+        proposalDigest: "a".repeat(64),
+        text: "scope",
+      }),
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => {
+        if (armFailure) {
+          failOnClock = armFailure;
+          armFailure = 0;
+        }
+        return writable;
+      },
+      sendCommand,
+      canReplay: (command: NonNullable<typeof original>) =>
+        command === original,
+      replayCommand,
+      close: () => {},
+    };
+    const { app } = await fixture(() => {
+      if (failOnClock && --failOnClock === 0)
+        throw new Error("synthetic admission failure");
+      return Date.now();
+    }, channel);
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const review = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-review",
+        headers: auth,
+        payload: { expires_at: "2000000000" },
+      });
+      const submit = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner",
+        headers: auth,
+        payload: { action: "approve", review: review.json().review },
+      });
+      expect(submit.json()).toEqual({ kind: "unknown" });
+      const history = await app.inject({
+        method: "GET",
+        url: "/api/kernel/owner-journal",
+        headers: auth,
+      });
+      expect(history.json().commands[0].canReplay).toBe(true);
+      expect(history.json().commands[0].approval).toEqual({
+        revision: "-1",
+        proposalDigest: "a".repeat(64),
+        scopeDigest: "b".repeat(64),
+        decisionId: String(original!.request.decision_id),
+        requestedExpiry: "2000000000",
+      });
+      const id = history.json().commands[0].commandId;
+      writable = false;
+      const busy = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-replay",
+        headers: auth,
+        payload: { commandId: id },
+      });
+      expect(busy.statusCode).toBe(503);
+      expect(replayCommand).not.toHaveBeenCalled();
+      const stillAvailable = await app.inject({
+        method: "GET",
+        url: "/api/kernel/owner-journal",
+        headers: auth,
+      });
+      expect(stillAvailable.json().commands[0].canReplay).toBe(true);
+      writable = true;
+      for (const clockCall of [1, 2]) {
+        armFailure = clockCall;
+        const refused = await app.inject({
+          method: "POST",
+          url: "/api/kernel/owner-replay",
+          headers: auth,
+          payload: { commandId: id },
+        });
+        expect(refused.statusCode).toBe(503);
+        expect(replayCommand).not.toHaveBeenCalled();
+        const retained = await app.inject({
+          method: "GET",
+          url: "/api/kernel/owner-journal",
+          headers: auth,
+        });
+        expect(retained.json().commands[0]).toMatchObject({
+          outcome: "unknown",
+          canReplay: true,
+        });
+      }
+      const pending = app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-replay",
+        headers: auth,
+        payload: { commandId: id },
+      });
+      await replayReady;
+      const concurrent = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-replay",
+        headers: auth,
+        payload: { commandId: id },
+      });
+      expect(concurrent.statusCode).toBe(409);
+      expect(replayCommand).toHaveBeenCalledTimes(1);
+      releaseReplay();
+      const result = await pending;
+      expect(result.json()).toMatchObject({
+        kind: "historical-receipt-shape",
+        action: "approve",
+      });
+      expect(sendCommand).toHaveBeenCalledTimes(1);
+      expect(replayCommand).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner-replay",
+            headers: auth,
+            payload: { commandId: id },
+          })
+        ).statusCode,
+      ).toBe(409);
+      const after = await app.inject({
+        method: "GET",
+        url: "/api/kernel/owner-journal",
+        headers: auth,
+      });
+      expect(after.json().commands[0]).toMatchObject({
+        outcome: "historical",
+        canReplay: false,
+        receipt: {
+          decisionId: String(original!.request.decision_id),
+          specDigest: "c".repeat(64),
+          effectiveExpiry: "2000000000",
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+  it("does not submit a reviewed command when the session is revoked during revalidation", async () => {
+    let reads = 0;
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sendCommand = vi.fn(async () => ({ kind: "unknown" as const }));
+    const { app, dir } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => {
+        if (++reads === 2) {
+          started();
+          await held;
+        }
+        return {
+          digest: "b".repeat(64),
+          proposalDigest: "a".repeat(64),
+          text: "scope",
+        };
+      },
+      readRevision: async () => ({ revision: "-1", status: "absent" }),
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const review = await app.inject({
+        method: "POST",
+        url: "/api/kernel/owner-review",
+        headers: auth,
+        payload: { expires_at: "2000000000" },
+      });
+      const request = app.inject({
+        method: "POST",
+        url: "/api/kernel/owner",
+        headers: auth,
+        payload: { action: "approve", review: review.json().review },
+      });
+      await ready;
+      await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: auth,
+        payload: {},
+      });
+      release();
+      expect((await request).statusCode).toBe(401);
+      expect(sendCommand).not.toHaveBeenCalled();
+      const state = openState(dir);
+      expect(
+        state.db.prepare("SELECT count(*) AS count FROM owner_commands").get()
+          ?.count,
+      ).toBe(0);
+      state.db.close();
+    } finally {
+      await app.close();
+    }
+  });
+  it("binds synthetic approval to one reviewed session, scope, revision and expiry", async () => {
+    let revision = "-1";
+    let scopeDigest = "b".repeat(64);
+    const sendCommand = vi.fn(
+      async (
+        _command: ReturnType<
+          typeof import("../server/kernel-owner-v1.ts").prepareLocalOwnerCommand
+        >,
+      ) => ({ kind: "unknown" as const }),
+    );
+    const { app, dir } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope: async () => ({
+        digest: scopeDigest,
+        proposalDigest: "a".repeat(64),
+        text: "synthetic scope",
+      }),
+      readRevision: async () => ({ revision, status: "absent" }),
+      canSend: () => true,
+      sendCommand,
+      close: () => {},
+    });
+    try {
+      const postReview = (cookie?: string, expires_at = "2000000000") =>
+        app.inject({
+          method: "POST",
+          url: "/api/kernel/owner-review",
+          headers: { ...headers, ...(cookie ? { cookie } : {}) },
+          payload: { expires_at },
+        });
+      expect((await postReview()).statusCode).toBe(401);
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const review = await postReview(cookie);
+      expect(review.statusCode).toBe(200);
+      expect(review.json()).toMatchObject({
+        scope: "program",
+        revision: "-1",
+        approvalExpiry: "2000000000",
+        text: "synthetic scope",
+      });
+      const reviewId = review.json().review as string;
+      const otherLogin = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const otherCookie = String(otherLogin.headers["set-cookie"]).split(
+        ";",
+      )[0]!;
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: { ...headers, cookie: otherCookie },
+            payload: { action: "approve", review: reviewId },
+          })
+        ).statusCode,
+      ).toBe(409);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: { ...headers, cookie, origin: "https://attacker.example" },
+            payload: { action: "approve", review: reviewId },
+          })
+        ).statusCode,
+      ).toBe(403);
+      revision = "0";
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: { ...headers, cookie },
+            payload: { action: "approve", review: reviewId },
+          })
+        ).statusCode,
+      ).toBe(409);
+      expect(sendCommand).not.toHaveBeenCalled();
+      revision = "-1";
+      const stale = await postReview(cookie);
+      scopeDigest = "c".repeat(64);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/kernel/owner",
+            headers: { ...headers, cookie },
+            payload: { action: "approve", review: stale.json().review },
+          })
+        ).statusCode,
+      ).toBe(409);
+      const current = await postReview(cookie);
+      const request = {
+        method: "POST" as const,
+        url: "/api/kernel/owner",
+        headers: { ...headers, cookie },
+        payload: { action: "approve", review: current.json().review },
+      };
+      expect((await app.inject(request)).json()).toEqual({ kind: "unknown" });
+      expect(sendCommand).toHaveBeenCalledTimes(1);
+      expect((await postReview(cookie)).statusCode).toBe(409);
+      const command = sendCommand.mock.calls[0]![0] as ReturnType<
+        typeof import("../server/kernel-owner-v1.ts").prepareLocalOwnerCommand
+      >;
+      expect(command.request).toMatchObject({
+        action: "approve",
+        expected_revision: -1n,
+        expires_at: 2000000000n,
+        proposal_digest: "a".repeat(64),
+        scope_digest: scopeDigest,
+      });
+      expect((await app.inject(request)).statusCode).toBe(409);
+      expect(sendCommand).toHaveBeenCalledTimes(1);
+      const history = await app.inject({
+        method: "GET",
+        url: "/api/kernel/owner-journal",
+        headers: { ...headers, cookie },
+      });
+      expect(history.json()).toMatchObject({
+        status: "available",
+        commands: [
+          {
+            scope: "program",
+            action: "approve",
+            outcome: "unknown",
+            receipt: null,
+          },
+        ],
+      });
+      expect(history.body).not.toContain("synthetic scope");
+      const state = openState(dir);
+      expect(
+        state.db.prepare("SELECT outcome FROM owner_commands").get()?.outcome,
+      ).toBe("unknown");
+      state.db.close();
+    } finally {
+      await app.close();
+    }
+  });
+  it("returns approval scope only after authenticated read and never caches it", async () => {
+    const readApprovalScope = vi
+      .fn()
+      .mockResolvedValueOnce({
+        digest: "a".repeat(64),
+        proposalDigest: "b".repeat(64),
+        text: "synthetic-scope",
+      })
+      .mockRejectedValueOnce(new Error("sensitive producer error"));
+    const { app } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({ digest: "b".repeat(64), text: "proposal" }),
+      readApprovalScope,
+      close: () => {},
+    });
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const first = await app.inject({
+        method: "GET",
+        url: "/api/kernel/approval-scope",
+        headers: auth,
+      });
+      expect(first.json()).toEqual({
+        status: "connected",
+        scope: "program",
+        digest: "a".repeat(64),
+        proposalDigest: "b".repeat(64),
+        text: "synthetic-scope",
+      });
+      expect(first.headers["cache-control"]).toBe("no-store");
+      const second = await app.inject({
+        method: "GET",
+        url: "/api/kernel/approval-scope",
+        headers: auth,
+      });
+      expect(second.json()).toEqual({ status: "disconnected" });
+      expect(second.body).not.toContain("sensitive producer error");
+      expect(readApprovalScope).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+  it("protects approval scope reads across session revocation", async () => {
+    let release!: (value: {
+      digest: string;
+      proposalDigest: string;
+      text: string;
+    }) => void;
+    let started!: () => void;
+    const pending = new Promise<{
+      digest: string;
+      proposalDigest: string;
+      text: string;
+    }>((resolve) => {
+      release = resolve;
+    });
+    const readStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const readApprovalScope = vi.fn(() => {
+      started();
+      return pending;
+    });
+    const { app } = await fixture(() => Date.now(), {
+      scope: "program",
+      readProposal: async () => ({ digest: "a".repeat(64), text: "proposal" }),
+      readApprovalScope,
+      close: () => {},
+    });
+    try {
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: "/api/kernel/approval-scope",
+            headers,
+          })
+        ).statusCode,
+      ).toBe(401);
+      expect(readApprovalScope).not.toHaveBeenCalled();
+      await app.inject({
+        method: "POST",
+        url: "/api/bootstrap",
+        headers,
+        payload: { token, password },
+      });
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: "/api/kernel/approval-scope",
+            headers: { ...auth, origin: "https://attacker.example" },
+          })
+        ).statusCode,
+      ).toBe(403);
+      const read = app.inject({
+        method: "GET",
+        url: "/api/kernel/approval-scope",
+        headers: auth,
+      });
+      await readStarted;
+      await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: auth,
+        payload: {},
+      });
+      release({
+        digest: "a".repeat(64),
+        proposalDigest: "b".repeat(64),
+        text: "synthetic-private-scope",
+      });
+      const result = await read;
+      expect(result.statusCode).toBe(401);
+      expect(result.body).not.toContain("synthetic-private-scope");
+      expect(readApprovalScope).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
   it("uses the restored cookie expires deadline without touching the session", async () => {
     const { app, dir } = await fixture();
     try {
@@ -121,7 +3003,10 @@ describe("authenticated application", () => {
           headers: { ...headers, cookie },
         });
         expect(passive.statusCode).toBe(200);
-        expect(passive.json()).toEqual({ authenticated: true });
+        expect(passive.json()).toEqual({
+          authenticated: true,
+          snapshotStatus: "unavailable",
+        });
         expect(passive.headers["set-cookie"]).toBeUndefined();
         expect(state.db.prepare("SELECT * FROM sessions").get()).toEqual({
           ...row,
@@ -180,15 +3065,17 @@ describe("authenticated application", () => {
         const initial = row();
         for (let i = 0; i < 3; i++) {
           now += 60_000;
-          const check = await app.inject({
-            method: "GET",
-            url: "/api/kernel/session-check",
-            headers: auth,
-          });
-          expect(check.statusCode).toBe(200);
-          expect(check.headers["set-cookie"]).toBeUndefined();
-          expect(check.headers["cache-control"]).toBe("no-store");
-          expect(row()).toEqual(initial);
+          for (const url of ["/api/kernel/session-check", "/api/router"]) {
+            const check = await app.inject({
+              method: "GET",
+              url,
+              headers: auth,
+            });
+            expect(check.statusCode).toBe(200);
+            expect(check.headers["set-cookie"]).toBeUndefined();
+            expect(check.headers["cache-control"]).toBe("no-store");
+            expect(row()).toEqual(initial);
+          }
         }
         if (mode === "idle") now += 28 * 60_000;
         if (mode === "absolute") {
@@ -223,6 +3110,13 @@ describe("authenticated application", () => {
         });
         expect(denied.statusCode).toBe(401);
         expect(denied.headers["set-cookie"]).toBeUndefined();
+        const cached = await app.inject({
+          method: "GET",
+          url: "/api/router",
+          headers: auth,
+        });
+        expect(cached.statusCode).toBe(401);
+        expect(cached.headers["set-cookie"]).toBeUndefined();
         expect(
           (
             await app.inject({
@@ -891,7 +3785,7 @@ describe("authenticated application", () => {
     state.db.close();
   });
 
-  it("issues local-only setup authority and revokes restored sessions", async () => {
+  it("issues local-only setup authority and restores without the owner descriptor when the journal is stale", async () => {
     const dir = mkdtempSync(join(tmpdir(), "console-cli-"));
     directories.push(dir);
     const env = { HOME: dir, CONSOLE_STATE_DIR: dir };
@@ -933,6 +3827,20 @@ describe("authenticated application", () => {
     });
     const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
     await app.close();
+    const backup = join(dir, "backup");
+    mkdirSync(backup, { mode: 0o700 });
+    for (const name of ["console.sqlite", "clock-guard"])
+      cpSync(join(dir, name), join(backup, name));
+    const newer = new DatabaseSync(join(dir, "console.sqlite"));
+    try {
+      newer
+        .prepare(
+          "INSERT INTO owner_commands (command_id, scope, input, outcome, created) VALUES (?, ?, ?, 'unknown', ?)",
+        )
+        .run("original", "program", Buffer.from("synthetic"), Date.now());
+    } finally {
+      newer.close();
+    }
     expect(
       spawnSync(process.execPath, ["server/bootstrap.ts", "issue"], {
         env,
@@ -941,12 +3849,12 @@ describe("authenticated application", () => {
     ).not.toBe(0);
     expect(
       spawnSync(process.execPath, ["server/bootstrap.ts", "revoke-sessions"], {
-        env,
+        env: { ...env, CONSOLE_STATE_DIR: backup },
         encoding: "utf8",
       }).status,
     ).toBe(0);
     const restored = await createApp({
-      stateDirectory: dir,
+      stateDirectory: backup,
       staticDirectory: assets,
       origin,
     });
@@ -959,6 +3867,30 @@ describe("authenticated application", () => {
         })
       ).statusCode,
     ).toBe(401);
+    const newLogin = await restored.inject({
+      method: "POST",
+      url: "/api/login",
+      headers,
+      payload: { password },
+    });
+    expect(newLogin.statusCode).toBe(200);
+    const auth = {
+      ...headers,
+      cookie: String(newLogin.headers["set-cookie"]).split(";")[0]!,
+    };
+    const journal = await restored.inject({
+      method: "GET",
+      url: "/api/kernel/owner-journal",
+      headers: auth,
+    });
+    expect(journal.json().commands).toEqual([]);
+    const denied = await restored.inject({
+      method: "POST",
+      url: "/api/kernel/owner",
+      headers: auth,
+      payload: { action: "approve", review: "f".repeat(64) },
+    });
+    expect(denied.statusCode).toBe(503);
     await restored.close();
   });
 
