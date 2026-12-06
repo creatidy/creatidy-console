@@ -251,15 +251,12 @@ function ProfileEditor({
   return (
     <>
       <p role="status">{notice}</p>
-      {profile !== undefined &&
-        !saving &&
-        pendingRevision !== null &&
-        !error && (
-          <p role="status">
-            The earlier save is still unconfirmed. This is the profile currently
-            stored. Reopen the editor to check again.
-          </p>
-        )}
+      {profile !== undefined && !saving && pendingRevision !== null && (
+        <p role="status">
+          The earlier save is still unconfirmed. This is the profile currently
+          stored. Reopen the editor to check again.
+        </p>
+      )}
       <p role="alert">{error}</p>
       {profile !== undefined && (
         <form

@@ -445,6 +445,21 @@ it.skipIf(!existsSync(chrome))(
           )
           .waitFor();
         expect(await model.inputValue()).toBe("sr-pin:synthetic/changed");
+        await model.fill("https://example.invalid/not-a-model");
+        await project
+          .getByRole("button", { name: "Save project profile" })
+          .press("Enter");
+        await page
+          .getByText(
+            "Use a repository in owner/name form and an exact Router model ID, not URLs or credentials.",
+            { exact: true },
+          )
+          .waitFor();
+        expect(
+          await page
+            .getByText(/The earlier save is still unconfirmed/)
+            .isVisible(),
+        ).toBe(true);
         await page.route(
           "**/api/kernel/session-check",
           failProfileSessionCheck,
