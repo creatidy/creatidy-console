@@ -3138,6 +3138,7 @@ it.skipIf(!existsSync(chrome))(
       const adminRequests = [];
       const adminNavigationRequests = [];
       const unexpectedAdminNavigationRequests = [];
+      const faviconReceived = Promise.withResolvers();
       let allowAdminNavigation = false;
       const position = {
         epoch: "a".repeat(32),
@@ -3202,6 +3203,7 @@ it.skipIf(!existsSync(chrome))(
           return;
         }
         if (request.url === "/favicon.ico") {
+          if (allowAdminNavigation) faviconReceived.resolve();
           response.writeHead(204).end();
           return;
         }
@@ -3393,18 +3395,32 @@ it.skipIf(!existsSync(chrome))(
       // Use the browser's native navigation; neither Console nor observer
       // credentials may appear on the actual synthetic Router request.
       allowAdminNavigation = true;
-      const [routerTab] = await Promise.all([
-        context.waitForEvent("page"),
-        page.keyboard.press("Enter"),
-      ]);
-      await routerTab
-        .getByRole("heading", { name: "Synthetic Router sign-in required" })
-        .waitFor();
-      expect(
-        await routerTab.evaluate(() => [window.opener, document.referrer]),
-      ).toEqual([null, ""]);
-      await routerTab.close();
-      allowAdminNavigation = false;
+      const faviconTimeout = setTimeout(
+        () =>
+          faviconReceived.reject(
+            new Error("Timed out waiting for the synthetic Router favicon"),
+          ),
+        5000,
+      );
+      void faviconReceived.promise.catch(() => {});
+      let routerTab;
+      try {
+        [routerTab] = await Promise.all([
+          context.waitForEvent("page"),
+          page.keyboard.press("Enter"),
+        ]);
+        await routerTab
+          .getByRole("heading", { name: "Synthetic Router sign-in required" })
+          .waitFor();
+        expect(
+          await routerTab.evaluate(() => [window.opener, document.referrer]),
+        ).toEqual([null, ""]);
+        await faviconReceived.promise;
+      } finally {
+        clearTimeout(faviconTimeout);
+        allowAdminNavigation = false;
+        if (routerTab && !routerTab.isClosed()) await routerTab.close();
+      }
       expect([...adminNavigationRequests].sort()).toEqual(
         ["GET /admin", "GET /admin/login", "GET /favicon.ico"].sort(),
       );
