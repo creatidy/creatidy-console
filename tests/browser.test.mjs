@@ -415,6 +415,15 @@ it.skipIf(!existsSync(chrome))(
       const closeProfile = page.getByRole("button", {
         name: "Close project profile",
       });
+      const failProfileSessionCheck = (route) => route.fulfill({ status: 503 });
+      const failedCheck = page.getByText(
+        "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
+        { exact: true },
+      );
+      const unconfirmedProfile = page.getByText(
+        "The save was not confirmed. Reopen the editor to check the saved profile before retrying.",
+        { exact: true },
+      );
       try {
         await model.fill("sr-pin:synthetic/late");
         await project
@@ -430,13 +439,26 @@ it.skipIf(!existsSync(chrome))(
           )
           .waitFor();
         expect(await model.inputValue()).toBe("sr-pin:synthetic/changed");
+        await page.route(
+          "**/api/kernel/session-check",
+          failProfileSessionCheck,
+        );
+        try {
+          await failedCheck.waitFor({ timeout: 8000 });
+          await unconfirmedProfile.waitFor();
+          expect(await project.count()).toBe(0);
+        } finally {
+          await page.unroute(
+            "**/api/kernel/session-check",
+            failProfileSessionCheck,
+          );
+        }
         forwardSave.resolve();
         expect(await lateReceipt.promise).toBe(200);
       } finally {
         forwardSave.resolve();
         await page.unroute("**/api/project-profile", holdProfileRequest);
       }
-      await closeProfile.press("Enter");
       await openProfile.press("Enter");
       await page
         .getByText("Saved project profile loaded.", { exact: true })
@@ -445,25 +467,27 @@ it.skipIf(!existsSync(chrome))(
       expect(
         await page.getByText(/The earlier save is still unconfirmed/).count(),
       ).toBe(0);
-      await page
-        .getByRole("button", { name: "Close project profile" })
-        .press("Enter");
-      const failProfileSessionCheck = (route) => route.fulfill({ status: 503 });
+      await page.route(
+        "**/api/project-profile",
+        (route) => route.fulfill({ status: 409 }),
+        { times: 1 },
+      );
       await page.route("**/api/kernel/session-check", failProfileSessionCheck);
       try {
-        const toggleProject = page.getByRole("button", {
-          name: "Open project profile",
-        });
-        await toggleProject.press("Enter");
         await model.fill("unsaved-synthetic-model");
+        await project
+          .getByRole("button", { name: "Save project profile" })
+          .press("Enter");
         await page
           .getByText(
-            "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
+            "The saved profile changed. Close and reopen the editor before saving again.",
             { exact: true },
           )
-          .waitFor({ timeout: 8000 });
+          .waitFor();
+        await failedCheck.waitFor({ timeout: 8000 });
         expect(await project.count()).toBe(0);
-        expect(await hasFocus(toggleProject)).toBe(true);
+        expect(await unconfirmedProfile.count()).toBe(0);
+        expect(await hasFocus(openProfile)).toBe(true);
       } finally {
         await page.unroute(
           "**/api/kernel/session-check",

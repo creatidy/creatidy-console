@@ -53,9 +53,9 @@ export default function ProjectProfilePanel({
       >
         {open ? "Close project profile" : "Open project profile"}
       </button>
+      <p role="status">{closureNotice}</p>
       <p role="status">
-        {closureNotice ||
-          (!open && pendingRevision !== null ? unconfirmedSave : "")}
+        {!open && pendingRevision !== null ? unconfirmedSave : ""}
       </p>
       {open && (
         <div ref={editor}>
@@ -114,9 +114,7 @@ function ProfileEditor({
     const checkFailed = () => {
       lifetime.abort();
       onCheckFailed(
-        saveInFlight.current || needsReload.current
-          ? `Session check failed. ${unconfirmedSave}`
-          : "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
+        "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
       );
     };
     void (async () => {
