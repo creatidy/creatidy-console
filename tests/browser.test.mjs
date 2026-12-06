@@ -3136,6 +3136,9 @@ it.skipIf(!existsSync(chrome))(
       const upstreamRequests = [];
       const key = "synthetic-browser-observer-key";
       const adminRequests = [];
+      const adminNavigationRequests = [];
+      const unexpectedAdminNavigationRequests = [];
+      let allowAdminNavigation = false;
       const position = {
         epoch: "a".repeat(32),
         sequence: 1,
@@ -3174,6 +3177,14 @@ it.skipIf(!existsSync(chrome))(
           heldRefresh = resolve;
         });
       upstream = createHttpServer((request, response) => {
+        const requestRecord = `${request.method} ${request.url}`;
+        upstreamRequests.push(requestRecord);
+        if (["/admin", "/admin/login", "/favicon.ico"].includes(request.url)) {
+          const requests = allowAdminNavigation
+            ? adminNavigationRequests
+            : unexpectedAdminNavigationRequests;
+          requests.push(requestRecord);
+        }
         if (request.url === "/admin") {
           adminRequests.push({
             method: request.method,
@@ -3195,7 +3206,6 @@ it.skipIf(!existsSync(chrome))(
           return;
         }
         calls++;
-        upstreamRequests.push(`${request.method} ${request.url}`);
         if (upstreamMode === "hold") {
           heldRefresh(response);
           return;
@@ -3382,6 +3392,7 @@ it.skipIf(!existsSync(chrome))(
       await page.unroute("**/api/router");
       // Use the browser's native navigation; neither Console nor observer
       // credentials may appear on the actual synthetic Router request.
+      allowAdminNavigation = true;
       const [routerTab] = await Promise.all([
         context.waitForEvent("page"),
         page.keyboard.press("Enter"),
@@ -3393,6 +3404,10 @@ it.skipIf(!existsSync(chrome))(
         await routerTab.evaluate(() => [window.opener, document.referrer]),
       ).toEqual([null, ""]);
       await routerTab.close();
+      allowAdminNavigation = false;
+      expect([...adminNavigationRequests].sort()).toEqual(
+        ["GET /admin", "GET /admin/login", "GET /favicon.ico"].sort(),
+      );
       expect(adminRequests).toEqual([
         {
           method: "GET",
@@ -3996,13 +4011,6 @@ it.skipIf(!existsSync(chrome))(
           })
           .count(),
       ).toBe(0);
-      expect(
-        upstreamRequests.every((request) =>
-          ["GET /observer/v1/snapshot", "POST /observer/v1/replay"].includes(
-            request,
-          ),
-        ),
-      ).toBe(true);
       await stopServer();
       await startServer();
       await page.reload();
@@ -4120,6 +4128,18 @@ it.skipIf(!existsSync(chrome))(
           fetch("/api/application").then((response) => response.status),
         ),
       ).toBe(401);
+      expect(unexpectedAdminNavigationRequests).toEqual([]);
+      expect(
+        upstreamRequests.every((request) =>
+          [
+            "GET /observer/v1/snapshot",
+            "POST /observer/v1/replay",
+            "GET /admin",
+            "GET /admin/login",
+            "GET /favicon.ico",
+          ].includes(request),
+        ),
+      ).toBe(true);
     } finally {
       await browser?.close();
       await stopServer();

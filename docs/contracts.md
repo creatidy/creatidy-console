@@ -714,10 +714,12 @@ Console #12 develops acceptance alongside the features it covers. The current
 checkout's synthetic tests exercise the Router observer's configured, replay,
 gap, denied, disconnected and unsupported states in `tests/router.test.ts`, and
 local session and browser behavior in `tests/server.test.ts` and
-`tests/browser.test.mjs`. The browser scenario checks keyboard activation of
-Router refresh and restricts observed synthetic upstream requests to the fixed
-observer operations. Its synthetic server and credentials are test-only; this is
-not an installed Router or a producer-derived conformance fixture.
+`tests/browser.test.mjs`. The browser scenario checks keyboard reachability and
+activation of Router refresh, records every request to the synthetic Router
+origin, and limits observer operations to the fixed snapshot/replay methods and
+paths while accounting separately for the expected administrator navigation,
+login and favicon requests. Its synthetic server and credentials are test-only;
+this is not an installed Router or a producer-derived conformance fixture.
 
 These checks do not establish an assistive-technology or browser matrix,
 producer CLI parity, actual command effects, cross-product peer isolation, or
