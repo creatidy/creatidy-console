@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { isLoopbackListener, isLoopbackOrigin } from "./loopback.ts";
 import { openState } from "./state.ts";
+import { parseProjectProfile } from "./project-profile.ts";
 import { createRouterObserver, RouterRefreshBusy } from "./router.ts";
 import { inspectEmptyMiSnapshot } from "./mi-empty-snapshot.ts";
 import {
@@ -236,13 +237,26 @@ export async function createApp(options: AppOptions) {
     };
   };
   const sessionSigner = new Signer(String(signing));
+  const readProjectProfile = () => {
+    const row = db
+      .prepare("SELECT value FROM settings WHERE name = 'project_profile_v1'")
+      .get();
+    if (!row) return null;
+    const profile = parseProjectProfile(JSON.parse(String(row.value)));
+    if (!profile?.revision) throw new Error("Invalid saved project profile");
+    return profile;
+  };
   app.addHook("onRequest", async (request, reply) => {
+    const route = request.routeOptions.url;
     if (
       request.method !== "GET" ||
-      (request.routeOptions.url !== "/api/kernel/session-check" &&
-        request.routeOptions.url !== "/api/router")
+      (route !== "/api/kernel/session-check" &&
+        route !== "/api/router" &&
+        route !== "/api/project-profile")
     )
       return;
+    if (route === "/api/project-profile" && !localConsoleOrigin())
+      return reply.code(403).send({ error: "Local Console required" });
     const cookieValue = request.cookies[cookieName];
     const signed = cookieValue ? sessionSigner.unsign(cookieValue) : undefined;
     if (!signed?.valid || !signed.value)
@@ -271,11 +285,13 @@ export async function createApp(options: AppOptions) {
       expiryTime <= Date.now()
     )
       return reply.code(401).send({ error: "Login required" });
-    return reply.send(
-      request.routeOptions.url === "/api/router"
-        ? routerObserver.view()
-        : { authenticated: true, snapshotStatus: snapshotStatus() },
-    );
+    if (route === "/api/router") return reply.send(routerObserver.view());
+    if (route === "/api/project-profile")
+      return reply.send({ profile: readProjectProfile() });
+    return reply.send({
+      authenticated: true,
+      snapshotStatus: snapshotStatus(),
+    });
   });
   await app.register(session, {
     secret: String(signing),
@@ -467,6 +483,37 @@ export async function createApp(options: AppOptions) {
     if (!(await authenticated(request)))
       return reply.code(401).send({ error: "Login required" });
     return { message: "Console session authenticated." };
+  });
+  app.get("/api/project-profile", async (_request, reply) =>
+    reply.code(401).send({ error: "Login required" }),
+  );
+  app.post("/api/project-profile", async (request, reply) => {
+    if (!localConsoleOrigin())
+      return reply.code(403).send({ error: "Local Console required" });
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    const input = parseProjectProfile(request.body);
+    if (!input)
+      return reply.code(400).send({ error: "Invalid project profile" });
+    const previous = readProjectProfile();
+    if (input.revision !== (previous?.revision ?? ""))
+      return reply.code(409).send({ error: "Project profile changed" });
+    const profile = { ...input, revision: randomBytes(16).toString("hex") };
+    const value = JSON.stringify(profile);
+    const result = previous
+      ? db
+          .prepare(
+            "UPDATE settings SET value = ? WHERE name = 'project_profile_v1' AND json_extract(value, '$.revision') = ?",
+          )
+          .run(value, previous.revision)
+      : db
+          .prepare(
+            "INSERT INTO settings (name, value) VALUES ('project_profile_v1', ?) ON CONFLICT (name) DO NOTHING",
+          )
+          .run(value);
+    if (result.changes !== 1)
+      return reply.code(409).send({ error: "Project profile changed" });
+    return { profile };
   });
   app.get("/api/router", async (_request, reply) =>
     reply.code(401).send({ error: "Login required" }),

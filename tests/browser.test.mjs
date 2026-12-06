@@ -266,6 +266,7 @@ it.skipIf(!existsSync(chrome))(
         ["Work and decisions", "Kernel snapshot"],
         ["Offline evidence", "Model Intelligence offline file"],
         ["Proposal and command history", "Kernel owner actions"],
+        ["Development project", "Development project"],
       ]) {
         await page
           .getByRole("link", { name: linkName, exact: true })
@@ -300,6 +301,36 @@ it.skipIf(!existsSync(chrome))(
           .getByText(/No supported local Kernel snapshot capability/)
           .isVisible(),
       ).toBe(true);
+      await page.evaluate(() =>
+        Reflect.deleteProperty(document, "visibilityState"),
+      );
+      await page
+        .getByRole("button", { name: "Open project profile" })
+        .press("Enter");
+      const project = page.getByRole("form", { name: "Project profile" });
+      const repository = project.getByLabel("Forgejo repository");
+      const model = project.getByLabel("Router model ID (manual choice)");
+      await repository.fill("example/synthetic-project");
+      await model.fill("sr-pin:synthetic/compact+v1");
+      await project
+        .getByRole("button", { name: "Save project profile" })
+        .press("Enter");
+      await page.getByText("Project profile saved.", { exact: true }).waitFor();
+      await switchVisibility("hidden");
+      await project.waitFor({ state: "detached" });
+      await switchVisibility("visible");
+      expect(await project.count()).toBe(0);
+      await page
+        .getByRole("button", { name: "Open project profile" })
+        .press("Enter");
+      await page
+        .getByText("Saved project profile loaded.", { exact: true })
+        .waitFor();
+      expect(await repository.inputValue()).toBe("example/synthetic-project");
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/compact+v1");
+      await page
+        .getByRole("button", { name: "Close project profile" })
+        .press("Enter");
       await page.evaluate(() =>
         Reflect.deleteProperty(document, "visibilityState"),
       );

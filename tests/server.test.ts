@@ -83,6 +83,109 @@ afterEach(() => {
 });
 
 describe("authenticated application", () => {
+  it("keeps one local, session-protected project profile across restart", async () => {
+    const { app, dir, assets } = await fixture();
+    let active = app;
+    const url = "/api/project-profile";
+    const proposed = {
+      revision: "",
+      repository: "example/synthetic-project",
+      model: "sr-pin:synthetic/compact+v1",
+    };
+    try {
+      expect((await app.inject({ url, headers })).statusCode).toBe(403);
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      expect((await app.inject({ url, headers })).statusCode).toBe(401);
+      expect(
+        (await app.inject({ method: "POST", url, headers, payload: proposed }))
+          .statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/bootstrap",
+            headers,
+            payload: { token, password },
+          })
+        ).statusCode,
+      ).toBe(200);
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      expect(login.statusCode).toBe(200);
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const read = () => active.inject({ url, headers: auth });
+      const save = (payload: object, requestHeaders = auth) =>
+        active.inject({
+          method: "POST",
+          url,
+          headers: requestHeaders,
+          payload,
+        });
+      expect((await read()).json()).toEqual({ profile: null });
+      expect(
+        (await save(proposed, { ...auth, origin: "https://example.invalid" }))
+          .statusCode,
+      ).toBe(403);
+      for (const payload of [
+        { ...proposed, credential: "synthetic-not-an-identifier" },
+        { ...proposed, repository: "https://example.invalid/example/project" },
+        { ...proposed, repository: "example/.." },
+        { ...proposed, model: "https://example.invalid/model" },
+        { ...proposed, model: "" },
+      ])
+        expect((await save(payload)).statusCode).toBe(400);
+      const first = await save(proposed);
+      expect(first.statusCode).toBe(200);
+      const { profile } = first.json();
+      expect(profile).toEqual({
+        ...proposed,
+        revision: expect.stringMatching(/^[0-9a-f]{32}$/),
+      });
+      expect((await save(proposed)).statusCode).toBe(409);
+      const edited = await save({
+        ...profile,
+        model: "exact-replacement:latest",
+      });
+      expect(edited.statusCode).toBe(200);
+      expect(edited.json().profile.revision).not.toBe(profile.revision);
+      expect((await save(profile)).statusCode).toBe(409);
+      await app.close();
+      active = await createApp({
+        stateDirectory: dir,
+        staticDirectory: assets,
+        origin,
+      });
+      await active.listen({ host: "127.0.0.1", port: 0 });
+      const reopened = await read();
+      expect(reopened.statusCode).toBe(200);
+      expect(reopened.headers["cache-control"]).toBe("no-store");
+      expect(reopened.headers["set-cookie"]).toBeUndefined();
+      expect(reopened.json()).toEqual(edited.json());
+      expect(
+        (
+          await active.inject({
+            method: "POST",
+            url: "/api/logout",
+            headers: auth,
+            payload: {},
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect((await read()).statusCode).toBe(401);
+      expect((await save(edited.json().profile)).statusCode).toBe(401);
+    } finally {
+      await active.close();
+    }
+  });
+
   it("does not interleave snapshot reads with approval revalidation or dispatch", async () => {
     let release!: () => void;
     let started!: () => void;

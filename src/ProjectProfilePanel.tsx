@@ -1,0 +1,244 @@
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import type { ProjectProfile } from "../server/project-profile";
+
+const endpoint = "/api/project-profile";
+
+export default function ProjectProfilePanel({
+  expired,
+}: {
+  expired: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    function hide() {
+      if (document.visibilityState !== "visible") setOpen(false);
+    }
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, []);
+
+  return (
+    <section aria-labelledby="project-profile-heading">
+      <h2 id="project-profile-heading" tabIndex={-1}>
+        Development project
+      </h2>
+      <p>
+        Save one local project and its intended Router model. Saving does not
+        connect to a producer or start a run.
+      </p>
+      <button
+        ref={toggle}
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        {open ? "Close project profile" : "Open project profile"}
+      </button>
+      {open && (
+        <ProfileEditor
+          expired={expired}
+          close={() => {
+            setOpen(false);
+            if (document.visibilityState === "visible") toggle.current?.focus();
+          }}
+        />
+      )}
+    </section>
+  );
+}
+
+function ProfileEditor({
+  expired,
+  close,
+}: {
+  expired: () => void;
+  close: () => void;
+}) {
+  const [profile, setProfile] = useState<ProjectProfile | null>();
+  const [notice, setNotice] = useState("Loading project profile.");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const saveInFlight = useRef(false);
+  const needsReload = useRef(false);
+  const onExpired = useEffectEvent(expired);
+  const onCheckFailed = useEffectEvent(close);
+
+  useEffect(() => {
+    const lifetime = new AbortController();
+    active.current = lifetime;
+    const options = () => ({
+      cache: "no-store" as const,
+      redirect: "error" as const,
+      signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)]),
+    });
+    const current = () =>
+      !lifetime.signal.aborted && document.visibilityState === "visible";
+    void (async () => {
+      try {
+        const response = await fetch(endpoint, options());
+        if (!current()) return;
+        if (response.status === 401) return onExpired();
+        if (!response.ok) throw new Error();
+        const result = (await response.json()) as {
+          profile: ProjectProfile | null;
+        };
+        if (!current()) return;
+        setProfile(result.profile);
+        setNotice(
+          result.profile
+            ? "Saved project profile loaded."
+            : "No project profile saved.",
+        );
+      } catch {
+        if (!current()) return;
+        setNotice("");
+        setError(
+          "Project profile unavailable. Use a local Console and reopen the editor to try again.",
+        );
+      }
+    })();
+    const timer = window.setInterval(async () => {
+      if (!current()) return;
+      try {
+        const response = await fetch("/api/kernel/session-check", options());
+        if (!current()) return;
+        if (response.status === 401) onExpired();
+        else if (!response.ok) onCheckFailed();
+      } catch {
+        if (current()) onCheckFailed();
+      }
+    }, 5000);
+    return () => {
+      lifetime.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const lifetime = active.current;
+    if (
+      !lifetime ||
+      profile === undefined ||
+      saveInFlight.current ||
+      needsReload.current ||
+      document.visibilityState !== "visible"
+    )
+      return;
+    const data = new FormData(event.currentTarget);
+    const current = () =>
+      !lifetime.signal.aborted && document.visibilityState === "visible";
+    saveInFlight.current = true;
+    setSaving(true);
+    setError("");
+    setNotice("Saving project profile.");
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)]),
+        body: JSON.stringify({
+          revision: profile?.revision ?? "",
+          repository: data.get("repository"),
+          model: data.get("model"),
+        }),
+      });
+      if (!current()) return;
+      if (response.status === 401) return expired();
+      if (response.status === 400) {
+        setNotice("");
+        setError(
+          "Use a repository in owner/name form and an exact Router model ID, not URLs or credentials.",
+        );
+        return;
+      }
+      if (response.status === 409) {
+        needsReload.current = true;
+        setNotice("");
+        setError(
+          "The saved profile changed. Close and reopen the editor before saving again.",
+        );
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const result = (await response.json()) as { profile: ProjectProfile };
+      if (!current()) return;
+      setProfile(result.profile);
+      setNotice("Project profile saved.");
+    } catch {
+      if (!current()) return;
+      needsReload.current = true;
+      setNotice("");
+      setError(
+        "Save could not be confirmed. Close and reopen the editor to check the saved profile.",
+      );
+    } finally {
+      saveInFlight.current = false;
+      if (current()) setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <p role="status">{notice}</p>
+      <p role="alert">{error}</p>
+      {profile !== undefined && (
+        <form
+          onSubmit={(event) => void save(event)}
+          aria-label="Project profile"
+        >
+          <label htmlFor="project-repository">Forgejo repository</label>
+          <input
+            id="project-repository"
+            name="repository"
+            defaultValue={profile?.repository}
+            required
+            maxLength={200}
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="project-repository-help"
+            readOnly={saving}
+          />
+          <p id="project-repository-help">
+            Use owner/name on forgejo.creatidy.com. Console does not check
+            repository access in this editor.
+          </p>
+          <label htmlFor="project-model">Router model ID (manual choice)</label>
+          <input
+            id="project-model"
+            name="model"
+            defaultValue={profile?.model}
+            required
+            maxLength={512}
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="project-model-help"
+            readOnly={saving}
+          />
+          <p id="project-model-help">
+            Use the exact ID from Router. Availability and policy are not
+            checked here. Do not enter credentials.
+          </p>
+          <button type="submit" aria-disabled={saving || needsReload.current}>
+            Save project profile
+          </button>
+          <p>
+            Task-fit advice and executed model are unavailable in this editor.
+            No Kilo handoff is configured.
+          </p>
+        </form>
+      )}
+    </>
+  );
+}

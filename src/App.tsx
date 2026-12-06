@@ -9,6 +9,7 @@ import RouterPanel from "./RouterPanel";
 import KernelOwnerPanel from "./KernelOwnerPanel";
 import KernelSnapshotPanel from "./KernelSnapshotPanel";
 import MiSnapshotPanel from "./MiSnapshotPanel";
+import ProjectProfilePanel from "./ProjectProfilePanel";
 import type { KernelSnapshotStatus } from "../server/kernel-owner-transport";
 
 type Session = {
@@ -294,6 +295,7 @@ export default function App() {
                 <a href="#kernel-snapshot-heading">Work and decisions</a>
                 <a href="#mi-snapshot-heading">Offline evidence</a>
                 <a href="#kernel-owner-heading">Proposal and command history</a>
+                <a href="#project-profile-heading">Development project</a>
               </>
             )}
           </nav>
@@ -317,6 +319,7 @@ export default function App() {
                 expired={() => invalidate(true)}
               />
               <KernelOwnerPanel expired={() => invalidate(true)} />
+              <ProjectProfilePanel expired={() => invalidate(true)} />
             </>
           )}
           <button
