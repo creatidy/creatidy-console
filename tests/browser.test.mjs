@@ -266,6 +266,7 @@ it.skipIf(!existsSync(chrome))(
         ["Work and decisions", "Kernel snapshot"],
         ["Offline evidence", "Model Intelligence offline file"],
         ["Proposal and command history", "Kernel owner actions"],
+        ["Development project", "Development project"],
       ]) {
         await page
           .getByRole("link", { name: linkName, exact: true })
@@ -300,6 +301,233 @@ it.skipIf(!existsSync(chrome))(
           .getByText(/No supported local Kernel snapshot capability/)
           .isVisible(),
       ).toBe(true);
+      await page.evaluate(() =>
+        Reflect.deleteProperty(document, "visibilityState"),
+      );
+      await page
+        .getByRole("button", { name: "Open project profile" })
+        .press("Enter");
+      const project = page.getByRole("form", { name: "Project profile" });
+      const repository = project.getByLabel("Forgejo repository");
+      const model = project.getByLabel("Router model ID (manual choice)");
+      await repository.fill("example/synthetic-project");
+      await model.fill("sr-pin:synthetic/compact+v1");
+      await project
+        .getByRole("button", { name: "Save project profile" })
+        .press("Enter");
+      await page.getByText("Project profile saved.", { exact: true }).waitFor();
+      await model.focus();
+      await switchVisibility("hidden");
+      await project.waitFor({ state: "detached" });
+      await switchVisibility("visible");
+      expect(await project.count()).toBe(0);
+      expect(
+        await hasFocus(
+          page.getByRole("button", { name: "Open project profile" }),
+        ),
+      ).toBe(true);
+      await page
+        .getByRole("button", { name: "Open project profile" })
+        .press("Enter");
+      await page
+        .getByText("Saved project profile loaded.", { exact: true })
+        .waitFor();
+      expect(await repository.inputValue()).toBe("example/synthetic-project");
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/compact+v1");
+      async function interruptProfileSave(nextModel, interrupt) {
+        const receiptReady = Promise.withResolvers();
+        const releaseReceipt = Promise.withResolvers();
+        const holdProfileReceipt = async (route) => {
+          try {
+            const upstream = await route.fetch({ timeout: 4000 });
+            receiptReady.resolve(upstream.status());
+            await releaseReceipt.promise;
+            await route.fulfill({ response: upstream });
+          } catch (error) {
+            receiptReady.resolve(String(error));
+          }
+        };
+        await page.route("**/api/project-profile", holdProfileReceipt, {
+          times: 1,
+        });
+        try {
+          await model.fill(nextModel);
+          await project
+            .getByRole("button", { name: "Save project profile" })
+            .press("Enter");
+          expect(await receiptReady.promise).toBe(200);
+          await interrupt();
+          await project.waitFor({ state: "detached" });
+          await page
+            .getByText(
+              "The save was not confirmed. Reopen the editor to check the saved profile before retrying.",
+              { exact: true },
+            )
+            .waitFor();
+        } finally {
+          releaseReceipt.resolve();
+          await page.unroute("**/api/project-profile", holdProfileReceipt);
+        }
+        await page
+          .getByRole("button", { name: "Open project profile" })
+          .press("Enter");
+        await page
+          .getByText("Saved project profile loaded.", { exact: true })
+          .waitFor();
+        expect(await model.inputValue()).toBe(nextModel);
+      }
+      await interruptProfileSave("sr-pin:synthetic/hidden", async () => {
+        await switchVisibility("hidden");
+        await project.waitFor({ state: "detached" });
+        await switchVisibility("visible");
+      });
+      const failLogout = (route) => route.fulfill({ status: 503 });
+      await page.route("**/api/logout", failLogout);
+      try {
+        await interruptProfileSave("sr-pin:synthetic/changed", async () => {
+          await page
+            .getByRole("button", { name: "Log out", exact: true })
+            .press("Enter");
+          await page
+            .getByText(
+              "Logout could not be confirmed. Check the server connection.",
+              { exact: true },
+            )
+            .waitFor();
+        });
+      } finally {
+        await page.unroute("**/api/logout", failLogout);
+      }
+      const requestHeld = Promise.withResolvers();
+      const forwardSave = Promise.withResolvers();
+      const lateReceipt = Promise.withResolvers();
+      const holdProfileRequest = async (route) => {
+        requestHeld.resolve();
+        await forwardSave.promise;
+        try {
+          const upstream = await route.fetch({ timeout: 4000 });
+          lateReceipt.resolve(upstream.status());
+          await route.fulfill({ response: upstream });
+        } catch (error) {
+          lateReceipt.resolve(String(error));
+        }
+      };
+      await page.route("**/api/project-profile", holdProfileRequest, {
+        times: 1,
+      });
+      const openProfile = page.getByRole("button", {
+        name: "Open project profile",
+      });
+      const closeProfile = page.getByRole("button", {
+        name: "Close project profile",
+      });
+      const failProfileSessionCheck = (route) => route.fulfill({ status: 503 });
+      const failedCheck = page.getByText(
+        "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
+        { exact: true },
+      );
+      const unconfirmedProfile = page.getByText(
+        "The save was not confirmed. Reopen the editor to check the saved profile before retrying.",
+        { exact: true },
+      );
+      try {
+        await model.fill("sr-pin:synthetic/late");
+        await project
+          .getByRole("button", { name: "Save project profile" })
+          .press("Enter");
+        await requestHeld.promise;
+        await closeProfile.press("Enter");
+        await openProfile.press("Enter");
+        await page
+          .getByText(
+            "The earlier save is still unconfirmed. The fields below are an editable draft, not a live view of the saved profile. Reopen the editor to read the saved profile again.",
+            { exact: true },
+          )
+          .waitFor();
+        expect(await model.inputValue()).toBe("sr-pin:synthetic/changed");
+        await model.fill("https://example.invalid/not-a-model");
+        await project
+          .getByRole("button", { name: "Save project profile" })
+          .press("Enter");
+        await page
+          .getByText(
+            "Use a repository in owner/name form and an exact Router model ID, not URLs or credentials.",
+            { exact: true },
+          )
+          .waitFor();
+        expect(
+          await page
+            .getByText(/editable draft, not a live view of the saved profile/)
+            .isVisible(),
+        ).toBe(true);
+        expect(await model.inputValue()).toBe(
+          "https://example.invalid/not-a-model",
+        );
+        await page.route(
+          "**/api/kernel/session-check",
+          failProfileSessionCheck,
+        );
+        try {
+          await failedCheck.waitFor({ timeout: 8000 });
+          await unconfirmedProfile.waitFor();
+          expect(await project.count()).toBe(0);
+        } finally {
+          await page.unroute(
+            "**/api/kernel/session-check",
+            failProfileSessionCheck,
+          );
+        }
+        forwardSave.resolve();
+        expect(await lateReceipt.promise).toBe(200);
+      } finally {
+        forwardSave.resolve();
+        await page.unroute("**/api/project-profile", holdProfileRequest);
+      }
+      await openProfile.press("Enter");
+      await page
+        .getByText("Saved project profile loaded.", { exact: true })
+        .waitFor();
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/late");
+      expect(
+        await page.getByText(/The earlier save is still unconfirmed/).count(),
+      ).toBe(0);
+      await page.route(
+        "**/api/project-profile",
+        (route) => route.fulfill({ status: 409 }),
+        { times: 1 },
+      );
+      await page.route("**/api/kernel/session-check", failProfileSessionCheck);
+      try {
+        await model.fill("unsaved-synthetic-model");
+        await project
+          .getByRole("button", { name: "Save project profile" })
+          .press("Enter");
+        await page
+          .getByText(
+            "The saved profile changed. Close and reopen the editor before saving again.",
+            { exact: true },
+          )
+          .waitFor();
+        await failedCheck.waitFor({ timeout: 8000 });
+        expect(await project.count()).toBe(0);
+        expect(await unconfirmedProfile.count()).toBe(0);
+        expect(await hasFocus(openProfile)).toBe(true);
+      } finally {
+        await page.unroute(
+          "**/api/kernel/session-check",
+          failProfileSessionCheck,
+        );
+      }
+      await page
+        .getByRole("button", { name: "Open project profile" })
+        .press("Enter");
+      await page
+        .getByText("Saved project profile loaded.", { exact: true })
+        .waitFor();
+      expect(await model.inputValue()).toBe("sr-pin:synthetic/late");
+      await page
+        .getByRole("button", { name: "Close project profile" })
+        .press("Enter");
       await page.evaluate(() =>
         Reflect.deleteProperty(document, "visibilityState"),
       );

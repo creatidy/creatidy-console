@@ -1,5 +1,32 @@
 # Producer Contracts and Evidence
 
+## Local Development Project Profile
+
+The Console-owned `GET /api/project-profile` and `POST /api/project-profile`
+operate on one profile in the current Console state directory. They require a
+current Console owner session and a loopback listener and origin. Both enforce
+the Console Host and cross-site checks; writes require the exact Origin. Reads
+do not extend the session or cache the profile in the browser.
+
+The request contains exactly `repository` (canonical Forgejo `owner/name`, not a
+URL), `model` (operator-entered Router identifier), and `revision`. Create with
+an empty revision; replace only with the exact revision last read. A successful
+save returns the committed profile with a new opaque revision. A stale revision
+returns `409` without overwriting the current profile; a repeated committed
+request conflicts rather than returning a historical receipt. Invalid input is
+rejected, and a denied session or topology cannot read or write. If a response
+is lost or the session cannot be checked, reopen the editor and read the current
+profile before deciding whether to save again. A timeout does not establish that
+the write failed. An unchanged revision leaves the earlier outcome unresolved; a
+changed revision prevents that earlier request from writing later but does not
+identify which request committed. The profile persists in Console's private
+state and is included in its ordinary state backup.
+
+The profile contains no credential fields, network destinations, producer
+permissions or execution grants. Saving a model is not checking its availability
+or policy, connecting to Forgejo or Router, handing off to Kilo, giving MI
+advice, or verifying a run.
+
 ## Current Producer and Browser Boundary
 
 Owner decision 2026-11-08 approves a Console-owned authenticated application
