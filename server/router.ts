@@ -358,14 +358,13 @@ export function createRouterObserver(
   }
   function view() {
     const config = configuration();
-    const consoleOrigin =
-      config?.adminConfirmed && status === "connected"
-        ? localConsoleOrigin?.()
-        : null;
+    const consoleOrigin = localConsoleOrigin?.();
     // Cookies are scoped to the host, not the port. Both origins must also
     // belong to the same trusted local browser/Console topology.
     const adminDestination =
       consoleOrigin &&
+      config?.adminConfirmed &&
+      status === "connected" &&
       origin &&
       new URL(consoleOrigin).hostname !== new URL(origin).hostname
         ? `${origin}/admin`
@@ -378,6 +377,9 @@ export function createRouterObserver(
       observation: facts ? observation : null,
       refreshed_at: facts ? refreshedAt : null,
       last_known: status === "disconnected" && facts !== null,
+      ...(consoleOrigin && status !== "configuration_error"
+        ? { settingsRevision: config?.fileRevision ?? "" }
+        : {}),
       ...(adminDestination ? { adminDestination } : {}),
     };
   }

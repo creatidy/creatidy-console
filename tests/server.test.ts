@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   cpSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -3995,6 +3996,138 @@ describe("authenticated application", () => {
     });
     expect(denied.statusCode).toBe(503);
     await restored.close();
+  });
+
+  it("recovers only an existing local owner, preserving state and fencing old sessions", async () => {
+    const { app, dir, assets } = await fixture();
+    let active = app;
+    const replacement = "synthetic-replacement-passphrase";
+    const env = { HOME: dir, CONSOLE_STATE_DIR: dir };
+    const recover = (
+      input: string,
+      environment: Record<string, string> = env,
+    ) =>
+      spawnSync(process.execPath, ["server/bootstrap.ts", "recover-owner"], {
+        env: environment,
+        input,
+        encoding: "utf8",
+        timeout: 5000,
+      });
+    const login = (value: string) =>
+      active.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password: value },
+      });
+    const cookie = (response: Awaited<ReturnType<typeof login>>) =>
+      String(response.headers["set-cookie"]).split(";")[0]!;
+    const authorize = (cookie: string) =>
+      active.inject({
+        method: "GET",
+        url: "/api/application",
+        headers: { ...headers, cookie },
+      });
+    try {
+      const missing = join(dir, "missing");
+      for (const environment of [
+        { HOME: dir },
+        { ...env, CONSOLE_STATE_DIR: "relative" },
+        { ...env, CONSOLE_STATE_DIR: missing },
+        env, // An initialized schema with no owner must not be bootstrapped by recovery.
+      ])
+        expect(recover(replacement, environment).status).not.toBe(0);
+      expect(existsSync(missing)).toBe(false);
+      expect(
+        (
+          await active.inject({
+            method: "POST",
+            url: "/api/bootstrap",
+            headers,
+            payload: { token, password },
+          })
+        ).statusCode,
+      ).toBe(200);
+      const old = cookie(await login(password));
+      const another = cookie(await login(password));
+      expect(another).not.toBe(old);
+      const routerFile = join(dir, "router.json");
+      const configured = JSON.stringify({
+        origin: "http://127.0.0.1:8000",
+        credential: "synthetic-recovery-observer-key",
+      });
+      writeFileSync(routerFile, configured, { mode: 0o600 });
+      const seed = new DatabaseSync(join(dir, "console.sqlite"));
+      seed
+        .prepare(
+          "INSERT INTO settings (name, value) VALUES ('project_profile_v1', ?)",
+        )
+        .run(
+          '{"repository":"synthetic/project","model":"test","revision":"pending"}',
+        );
+      seed
+        .prepare(
+          "INSERT INTO owner_commands (command_id, scope, input, outcome, created) VALUES (?, ?, ?, 'unknown', ?)",
+        )
+        .run("id", "scope", Buffer.from("synthetic"), Date.now());
+      seed.close();
+      expect(recover("short").status).not.toBe(0);
+      expect((await authorize(old)).statusCode).toBe(200);
+      expect(
+        (
+          await active.inject({
+            method: "POST",
+            url: "/api/recover-owner",
+            headers,
+            payload: { password: replacement },
+          })
+        ).statusCode,
+      ).toBe(404);
+      // Intentionally keep this synthetic process open to check its stale signer fence.
+      const result = recover(`${replacement}\n`);
+      expect(result.status).toBe(0);
+      expect(`${result.stdout}${result.stderr}`).not.toContain(replacement);
+      for (const session of [old, another])
+        expect((await authorize(session)).statusCode).toBe(401);
+      expect((await login(replacement)).statusCode).not.toBe(200);
+      await active.close();
+      active = await createApp({
+        stateDirectory: dir,
+        staticDirectory: assets,
+        origin,
+      });
+      for (const session of [old, another])
+        expect((await authorize(session)).statusCode).toBe(401);
+      expect((await login(password)).statusCode).toBe(401);
+      const fresh = await login(replacement);
+      expect(fresh.statusCode).toBe(200);
+      expect((await authorize(cookie(fresh))).statusCode).toBe(200);
+      expect(readFileSync(routerFile, "utf8")).toBe(configured);
+      const stored = new DatabaseSync(join(dir, "console.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        expect(stored.prepare("SELECT id FROM owner").all()).toEqual([
+          { id: 1 },
+        ]);
+        expect(
+          stored
+            .prepare("SELECT command_id, outcome FROM owner_commands")
+            .all(),
+        ).toEqual([{ command_id: "id", outcome: "unknown" }]);
+        expect(
+          stored
+            .prepare(
+              "SELECT value FROM settings WHERE name = 'project_profile_v1'",
+            )
+            .get()?.value,
+        ).toContain("synthetic/project");
+      } finally {
+        stored.close();
+      }
+    } finally {
+      await active.close();
+    }
   });
 
   it("rejects unsafe state paths and HTTPS without TLS", async () => {

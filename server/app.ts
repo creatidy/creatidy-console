@@ -2,7 +2,7 @@ import Fastify from "fastify";
 import cookie, { Signer } from "@fastify/cookie";
 import session from "@fastify/session";
 import fastifyStatic from "@fastify/static";
-import { hash, verify } from "@node-rs/argon2";
+import { verify } from "@node-rs/argon2";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -11,6 +11,13 @@ import { isLoopbackListener, isLoopbackOrigin } from "./loopback.ts";
 import { openState } from "./state.ts";
 import { parseProjectProfile } from "./project-profile.ts";
 import { createRouterObserver, RouterRefreshBusy } from "./router.ts";
+import {
+  readRouterConfig,
+  validateRouterOrigin,
+  validObserverCredential,
+  writeRouterConfig,
+} from "./router-config.ts";
+import { hashOwnerPassword, validOwnerPassword } from "./owner-password.ts";
 import { inspectEmptyMiSnapshot } from "./mi-empty-snapshot.ts";
 import {
   compareMiPublications,
@@ -136,6 +143,8 @@ export async function createApp(options: AppOptions) {
   const {
     db,
     store,
+    bindSessionSigningKey,
+    currentOwnerSession,
     revoke,
     clock: now,
     beginOwnerCommand,
@@ -153,6 +162,7 @@ export async function createApp(options: AppOptions) {
       "INSERT INTO settings (name, value) VALUES ('signing_key', ?)",
     ).run(signing);
   }
+  bindSessionSigningKey(String(signing));
   const app = Fastify({
     logger: false,
     bodyLimit: 4096,
@@ -336,12 +346,6 @@ export async function createApp(options: AppOptions) {
     );
   };
   const digest = (text: string) => createHash("sha256").update(text).digest();
-  const parameters = {
-    algorithm: 2,
-    memoryCost: 19_456,
-    timeCost: 2,
-    parallelism: 1,
-  };
 
   async function authenticated(request: import("fastify").FastifyRequest) {
     if (!request.session.owner) return false;
@@ -389,13 +393,13 @@ export async function createApp(options: AppOptions) {
           timingSafeEqual(expected, actual) &&
           grant.expires > now();
       }
-      if (!valid || password.length < 12 || password.length > 1024) {
+      if (!valid || !validOwnerPassword(password)) {
         failed(state);
         return reply.code(400).send({ error: "Setup request denied" });
       }
       hashing = true;
       try {
-        const passwordHash = await hash(password, parameters);
+        const passwordHash = await hashOwnerPassword(password);
         const checkedAt = now();
         db.exec("BEGIN IMMEDIATE");
         try {
@@ -517,6 +521,78 @@ export async function createApp(options: AppOptions) {
   });
   app.get("/api/router", async (_request, reply) =>
     reply.code(401).send({ error: "Login required" }),
+  );
+  app.post(
+    "/api/router/settings",
+    {
+      bodyLimit: 10 * 1024,
+      onRequest: async (request, reply) => {
+        if (!localConsoleOrigin())
+          return reply.code(403).send({ error: "Local Console required" });
+        if (!request.session.owner)
+          return reply.code(401).send({ error: "Login required" });
+        if (
+          !/^application\/json(?:\s*;|$)/i.test(
+            request.headers["content-type"] ?? "",
+          )
+        )
+          return reply.code(415).send({ error: "JSON required" });
+      },
+    },
+    async (request, reply) => {
+      const input = request.body;
+      const invalid = () =>
+        reply.code(400).send({ error: "Invalid observer settings" });
+      if (
+        !input ||
+        typeof input !== "object" ||
+        Object.keys(input).length !== 3 ||
+        !("origin" in input) ||
+        typeof input.origin !== "string" ||
+        !("credential" in input) ||
+        typeof input.credential !== "string" ||
+        !("revision" in input) ||
+        typeof input.revision !== "string" ||
+        !/^(?:[a-f0-9]{64})?$/.test(input.revision) ||
+        !validObserverCredential(input.credential) ||
+        input.origin.includes(input.credential)
+      )
+        return invalid();
+      let destination: string;
+      try {
+        destination = validateRouterOrigin(input.origin);
+      } catch {
+        return invalid();
+      }
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      if (reply.raw.destroyed || request.raw.socket.destroyed) return reply;
+      const at = now();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (
+          !currentOwnerSession(
+            request.session.sessionStoreId,
+            request.session.sessionId,
+            at,
+          )
+        )
+          return reply.code(401).send({ error: "Login required" });
+        const previous = readRouterConfig(options.stateDirectory);
+        if (input.revision !== (previous?.fileRevision ?? ""))
+          return reply.code(409).send({ error: "Observer settings changed" });
+        writeRouterConfig(
+          options.stateDirectory,
+          destination,
+          input.credential,
+        );
+      } finally {
+        // The write fence only serializes Console state users; router.json is
+        // replaced atomically by the file writer, not a SQLite transaction.
+        db.exec("ROLLBACK");
+      }
+      return reply.code(204).send();
+    },
   );
   app.post("/api/router/refresh", async (request, reply) => {
     if (!(await authenticated(request)))

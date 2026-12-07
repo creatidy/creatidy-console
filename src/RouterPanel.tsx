@@ -1,12 +1,12 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { RouterView } from "../server/router.ts";
 import { useNavigationFocus } from "./useNavigationFocus.ts";
+import RouterSettings from "./RouterSettings.tsx";
 
 type ReadIntent = "passive" | "retry" | "refresh";
 
 const descriptions: Record<RouterView["status"], string> = {
-  unconfigured:
-    "Not configured. Add a local observer connection using the Console command line.",
+  unconfigured: "No Router observer connection is saved in this Console.",
   configured:
     "Configured, but not yet observed. Refresh to request a snapshot.",
   connected:
@@ -181,7 +181,11 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
     if (
       foreground ||
       (!active.current &&
-        (readFailed || view?.facts || view?.origin || view?.gap))
+        (readFailed ||
+          view?.facts ||
+          view?.origin ||
+          view?.gap ||
+          view?.settingsRevision !== undefined))
     )
       void load();
   });
@@ -220,7 +224,11 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       <h2 id="router-heading" tabIndex={-1} ref={navigation.fallback}>
         Router observer
       </h2>
-      <div className="visually-hidden" role="status">
+      <div
+        className="visually-hidden"
+        role="status"
+        aria-label="Router observation status"
+      >
         {announcement}
       </div>
       {readFailed && activity === null && (
@@ -250,6 +258,14 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               ? "Refresh Router"
               : "Retry Router status"}
       </button>
+      {view?.settingsRevision !== undefined && (
+        <RouterSettings
+          origin={view.origin}
+          revision={view.settingsRevision}
+          reconcile={() => void load("retry")}
+          expired={expired}
+        />
+      )}
       {!view || activity !== null ? (
         !readFailed || activity !== null ? (
           <p>Checking connection configuration and session.</p>

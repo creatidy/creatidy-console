@@ -27,8 +27,12 @@ const key = (value: string) => createHash("sha256").update(value).digest("hex");
 const idleLifetime = 30 * 60_000;
 const absoluteLifetime = 24 * 60 * 60_000;
 
-export function openState(directory: string, now: () => number = Date.now) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+export function openState(
+  directory: string,
+  now: () => number = Date.now,
+  requireOwner = false,
+) {
+  if (!requireOwner) mkdirSync(directory, { recursive: true, mode: 0o700 });
   const directoryInfo = lstatSync(directory);
   if (
     !directoryInfo.isDirectory() ||
@@ -43,7 +47,10 @@ export function openState(directory: string, now: () => number = Date.now) {
   const path = join(directory, "console.sqlite");
   const fd = openSync(
     path,
-    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW,
+    (requireOwner ? 0 : constants.O_CREAT) |
+      constants.O_RDWR |
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
     0o600,
   );
   try {
@@ -70,6 +77,11 @@ export function openState(directory: string, now: () => number = Date.now) {
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (version !== 0 && version !== 1 && version !== 2 && version !== 3)
       throw new Error("Unsupported state version");
+    if (
+      requireOwner &&
+      (version === 0 || !db.prepare("SELECT id FROM owner WHERE id = 1").get())
+    )
+      throw new Error("Recovery requires an initialized Console owner");
     if (version === 0) {
       db.exec(`
       CREATE TABLE owner (id INTEGER PRIMARY KEY CHECK(id = 1), password_hash TEXT NOT NULL);
@@ -223,6 +235,7 @@ export function openState(directory: string, now: () => number = Date.now) {
     throw error;
   }
 
+  let sessionSigningKey: string | null = null;
   const store: SessionStore = {
     get(id, callback) {
       try {
@@ -251,15 +264,25 @@ export function openState(directory: string, now: () => number = Date.now) {
         db.prepare(
           "DELETE FROM sessions WHERE idle_expires <= ? OR absolute_expires <= ?",
         ).run(created, created);
-        db.prepare(
-          "INSERT INTO sessions (id, generation, data, idle_expires, absolute_expires) VALUES (?, ?, ?, ?, ?)",
-        ).run(
-          key(id),
-          key(generation),
-          JSON.stringify(session),
-          created + idleLifetime,
-          created + absoluteLifetime,
-        );
+        // A server left running through recovery must not issue sessions with
+        // its old signing key, even if a login was already verifying a hash.
+        const inserted = db
+          .prepare(
+            `INSERT INTO sessions (id, generation, data, idle_expires, absolute_expires)
+           SELECT ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS
+             (SELECT 1 FROM settings WHERE name = 'signing_key' AND value = ?)`,
+          )
+          .run(
+            key(id),
+            key(generation),
+            JSON.stringify(session),
+            created + idleLifetime,
+            created + absoluteLifetime,
+            sessionSigningKey,
+            sessionSigningKey,
+          );
+        if (inserted.changes !== 1)
+          throw new Error("Session signing key changed");
         callback();
       } catch (error) {
         callback(error);
@@ -617,8 +640,12 @@ export function openState(directory: string, now: () => number = Date.now) {
   return {
     db,
     store,
+    bindSessionSigningKey: (signingKey: string) => {
+      sessionSigningKey = signingKey;
+    },
     revoke,
     clock,
+    currentOwnerSession,
     beginOwnerCommand,
     ownerCommandBlocked,
     beginOwnerReplay,

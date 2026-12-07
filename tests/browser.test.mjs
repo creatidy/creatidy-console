@@ -3494,6 +3494,54 @@ it.skipIf(!existsSync(chrome))(
         upstream.listen(0, "127.0.0.1", resolve);
       });
       const routerOrigin = `http://127.0.0.1:${upstream.address().port}`;
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page
+        .getByRole("button", { name: "Set up Router observer" })
+        .press("Enter");
+      await page
+        .getByLabel("Router origin", { exact: true })
+        .fill(routerOrigin);
+      const observerKey = page.getByLabel("Observer key", { exact: true });
+      await observerKey.fill(key);
+      expect(await observerKey.getAttribute("type")).toBe("password");
+      await assertReflow();
+      const [, savedSettings] = await Promise.all([
+        page
+          .getByRole("button", { name: "Save observer settings" })
+          .press("Enter"),
+        page.waitForResponse((response) =>
+          response.url().endsWith("/api/router/settings"),
+        ),
+      ]);
+      expect(savedSettings.status()).toBe(204);
+      await page.getByText(/Observer settings saved in this Console/).waitFor();
+      expect(
+        JSON.parse(readFileSync(join(state, "router.json"), "utf8")),
+      ).toEqual({ origin: routerOrigin, credential: key });
+      expect(calls).toBe(0);
+      await page
+        .getByRole("button", { name: "Refresh Router", exact: true })
+        .press("Enter");
+      await page
+        .getByText("Last Router refresh succeeded.", { exact: false })
+        .waitFor();
+      expect(upstreamRequests).toEqual(["GET /observer/v1/snapshot"]);
+      expect(
+        await page
+          .getByRole("link", { name: /Open Router administration/ })
+          .count(),
+      ).toBe(0);
+      await page
+        .getByRole("button", { name: "Edit observer settings" })
+        .press("Enter");
+      expect(await observerKey.inputValue()).toBe("");
+      expect(await page.content()).not.toContain(key);
+      await page
+        .getByRole("button", { name: "Close observer settings" })
+        .press("Enter");
+      await page.setViewportSize({ width: 1280, height: 720 });
+      calls = 0;
+      upstreamRequests.length = 0;
       writeFileSync(
         join(state, "router.json"),
         JSON.stringify({
@@ -3548,7 +3596,7 @@ it.skipIf(!existsSync(chrome))(
       const routerObservation = page.getByText("Inspect Router observations");
       const routerStatus = page
         .getByRole("region", { name: "Router observer" })
-        .getByRole("status");
+        .getByRole("status", { name: "Router observation status" });
       await routerStatus
         .filter({
           hasText:
@@ -3927,12 +3975,7 @@ it.skipIf(!existsSync(chrome))(
       );
       await page.evaluate(() => window.releaseRouterPassiveCheck());
       await page.getByText("m".repeat(64), { exact: false }).waitFor();
-      expect(
-        await page
-          .getByRole("region", { name: "Router observer" })
-          .getByRole("status")
-          .textContent(),
-      ).toBe("");
+      expect(await routerStatus.textContent()).toBe("");
       expect
         .soft(
           await refreshControl.evaluate(
