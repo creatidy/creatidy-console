@@ -242,19 +242,22 @@ path under the shared self-remediation contract, and return the existing
 structured JSON verdict/result. Any HEAD/base change invalidates approval and
 requires a new counted review.
 
-REQUEST_CHANGES: understand/reproduce actionable in-scope findings, remediate
-with appropriate regression evidence, validate, commit normally and push the
-SAME PR, then obtain a new whole-PR review. Never amend, squash, force-push or
-rewrite history to clean the loop. COMMENT and failed review dispatches consume
-a slot: distinguish findings, infrastructure failure and disagreement; diagnose
-and change environment/strategy, automatically using another available
-authorized independent path within both budgets. Preserve all ordinals.
-READY_TO_MERGE is internal, not loop termination. At the effective ceiling,
-exact valid APPROVE may advance to MERGE; owner decisions terminate
-STOP_AND_ASK, exhausted infrastructure paths or review budget yield BLOCKED,
-remaining actionable defects STOP_REVISE. Without an effective exception, no
-review 11; never make unreviewable further patches or exceed the effective
-ceiling.
+Apply the non-approval assessment gate in `/finish-pr` before choosing a
+response to a valid current `REQUEST_CHANGES` or `COMMENT`, including reentry.
+Follow `/finish-pr` routing for both verdicts; without an actionable finding or
+owner decision use its bounded evidence recovery, not a patch or push. For
+actionable in-scope findings, understand and reproduce them, remediate with
+appropriate regression evidence, validate, commit normally and push the SAME PR,
+then obtain a new whole-PR review. Never amend, squash, force-push or rewrite
+history to clean the loop. COMMENT and failed review dispatches consume a slot:
+distinguish findings, infrastructure failure and disagreement; diagnose and
+change environment/strategy, automatically using another available authorized
+independent path within both budgets. Preserve all ordinals. READY_TO_MERGE is
+internal, not loop termination. At the effective ceiling, exact valid APPROVE
+may advance to MERGE; owner decisions terminate STOP_AND_ASK, exhausted
+infrastructure paths or review budget yield BLOCKED, remaining actionable
+defects STOP_REVISE. Without an effective exception, no review 11; never make
+unreviewable further patches or exceed the effective ceiling.
 
 ## MERGE
 
