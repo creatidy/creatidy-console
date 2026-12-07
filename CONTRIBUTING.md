@@ -420,6 +420,7 @@ terminal with that path exported:
 ```bash
 (
   set +x
+  set +a
   cd "${APP:?set the active app path}" || exit 1
   export CONSOLE_STATE_DIR="${CONSOLE_STATE_DIR:?set the active state path}"
   unset new_owner_password confirmation

@@ -3998,6 +3998,53 @@ describe("authenticated application", () => {
     await restored.close();
   });
 
+  it("passes the documented recovery password only on stdin even with allexport", () => {
+    const dir = mkdtempSync(join(tmpdir(), "console-recovery-shell-"));
+    directories.push(dir);
+    const guide = readFileSync(
+      new URL("../CONTRIBUTING.md", import.meta.url),
+      "utf8",
+    );
+    const recipe = guide
+      .split("### Recover the Console Owner Password\n")[1]
+      ?.match(/```bash\n([\s\S]*?)\n```/)?.[1];
+    expect(recipe).toBeDefined();
+    const fixturePassword = "synthetic-recovery-shell-input";
+    const child = `
+      const { readFileSync } = require("node:fs");
+      const exported = ["new_owner_password", "confirmation"].some((name) => name in process.env);
+      if (exported) process.exit(2);
+      if (process.argv.slice(1).join(" ") !== "server/bootstrap.ts recover-owner" ||
+          readFileSync(0, "utf8") !== ${JSON.stringify(`${fixturePassword}\n`)}) process.exit(3);
+    `;
+    for (const exportAll of [false, true]) {
+      const run = spawnSync(
+        "/bin/bash",
+        [
+          "--noprofile",
+          "--norc",
+          ...(exportAll ? ["-a"] : []),
+          "-c",
+          `node() { "$FIXTURE_NODE" -e '${child}' "$@"; }\n${recipe}`,
+        ],
+        {
+          env: {
+            HOME: dir,
+            TMPDIR: dir,
+            APP: dir,
+            CONSOLE_STATE_DIR: dir,
+            FIXTURE_NODE: process.execPath,
+          },
+          input: `${fixturePassword}\n${fixturePassword}\n`,
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      expect(run.status, `allexport=${exportAll}`).toBe(0);
+      expect(`${run.stdout}${run.stderr}`).not.toContain(fixturePassword);
+    }
+  });
+
   it("recovers only an existing local owner, preserving state and fencing old sessions", async () => {
     const { app, dir, assets } = await fixture();
     let active = app;
