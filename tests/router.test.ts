@@ -396,7 +396,11 @@ describe("Router observer", () => {
     writeConfig(dir, fixture.origin);
     const observer = createRouterObserver(dir);
     expect(observer.view().status).toBe("configured");
+    expect(observer.view().refreshed_at).toBeNull();
     const initial = await observer.refresh();
+    expect(new Date(initial.refreshed_at!).toISOString()).toBe(
+      initial.refreshed_at,
+    );
     expect(initial.facts?.resources[0]?.identity.model).toBe("model-a");
     expect(initial.facts?.resources[0]?.quotas[0]?.remaining_percent).toBe(50);
     const replayed = await observer.refresh();
@@ -405,6 +409,7 @@ describe("Router observer", () => {
     fixture.setMode("gap-fail");
     const incomplete = await observer.refresh();
     expect(incomplete.status).toBe("disconnected");
+    expect(incomplete.refreshed_at).toBe(replayed.refreshed_at);
     expect(incomplete.gap).toContain("Resynchronization is required");
     expect(incomplete.facts?.resources[0]?.identity.model).toBe("model-b");
     fixture.setMode("gap");
@@ -434,6 +439,7 @@ describe("Router observer", () => {
     const denied = await observer.refresh();
     expect(denied.status).toBe("denied");
     expect(denied.facts).toBeNull();
+    expect(denied.refreshed_at).toBeNull();
     fixture.setMode("normal");
     expect((await observer.refresh()).status).toBe("connected");
     await new Promise<void>((resolve) => fixture.server.close(() => resolve()));

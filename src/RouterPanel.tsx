@@ -261,12 +261,6 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               ? "Console could not confirm a new Router observation."
               : descriptions[view.status]}
           </p>
-          {view.origin && (
-            <p>
-              Configured origin: <code>{view.origin}</code>. This is not a
-              verified producer instance identity.
-            </p>
-          )}
           {view.adminDestination && !view.refreshUnconfirmed ? (
             <p>
               <a
@@ -281,25 +275,46 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               . Router handles its own sign-in. An existing session may not be
               sent on cross-site arrival; sign in there if requested.
             </p>
-          ) : (
-            <p>
-              Router administration link unavailable. It requires confirmed
-              local administration, a successful observer refresh, and distinct
-              Console and Router hostnames.
-            </p>
-          )}
-          {view.gap && <p>{view.gap}</p>}
+          ) : null}
           {(view.last_known || view.refreshUnconfirmed) && (
             <p>Last-known data follows; it may be stale.</p>
           )}
           {view.facts && (
-            <p>
-              {view.last_known || view.refreshUnconfirmed
-                ? "Last-known inventory"
-                : "Observed inventory"}
-              : {view.facts.resource_count} resources, {view.facts.source_count}{" "}
-              sources, {view.facts.discovery_count} discoveries.
-            </p>
+            <div className="router-overview">
+              <p>
+                Last successful Console refresh:{" "}
+                {view.refreshed_at ?? "unknown"}. This is not a producer
+                observation timestamp.
+              </p>
+              <h3>Resources ({view.facts.resource_count})</h3>
+              {view.facts.resources.length === 0 ? (
+                <p>No resources in this observation.</p>
+              ) : (
+                <ul className="router-resources">
+                  {view.facts.resources.map((resource, index) => (
+                    <li key={`${resource.identity.resource_id}-${index}`}>
+                      <strong>{resource.identity.model}</strong>
+                      <span>
+                        {resource.identity.provider} /{" "}
+                        {resource.identity.resource_id}
+                      </span>
+                      <span>
+                        Observed enabled: {String(resource.enabled)};
+                        availability: {resource.availability}; freshness:{" "}
+                        {resource.freshness}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {view.facts.resource_count > view.facts.resources.length && (
+                <p>
+                  Showing {view.facts.resources.length} of{" "}
+                  {view.facts.resource_count} resources.
+                </p>
+              )}
+              <p>Observed state is not a live admission guarantee.</p>
+            </div>
           )}
           {staleResources > 0 && (
             <p>
@@ -308,6 +323,31 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
             </p>
           )}
         </>
+      )}
+      {view && activity === null && (
+        <details>
+          <summary>Connection and observation details</summary>
+          {view.origin && (
+            <p>
+              Configured origin: <code>{view.origin}</code>. This is not a
+              verified producer instance identity.
+            </p>
+          )}
+          {!view.adminDestination || view.refreshUnconfirmed ? (
+            <p>
+              Router administration link unavailable. It requires confirmed
+              local administration, a successful observer refresh, and distinct
+              Console and Router hostnames.
+            </p>
+          ) : null}
+          {view.gap && <p>{view.gap}</p>}
+          {view.facts && (
+            <p>
+              Sources: {view.facts.source_count}; discoveries:{" "}
+              {view.facts.discovery_count}.
+            </p>
+          )}
+        </details>
       )}
       {view?.facts && (
         <details
@@ -333,8 +373,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
                 <ul>
                   {view.facts.resources.map((resource, index) => (
                     <li key={`${resource.identity.resource_id}-${index}`}>
-                      <strong>{resource.identity.resource_id}</strong> /{" "}
-                      {resource.identity.provider} / {resource.identity.model}
+                      <strong>{resource.identity.resource_id}</strong>
                       <br />
                       Channel: {resource.identity.channel}; variant:{" "}
                       {resource.identity.variant ?? "unknown"}; entitlement:{" "}
