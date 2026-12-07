@@ -3,6 +3,8 @@ import {
   constants,
   closeSync,
   fstatSync,
+  fsyncSync,
+  lstatSync,
   openSync,
   readSync,
   renameSync,
@@ -19,6 +21,28 @@ export interface RouterConfig {
 }
 
 export const ROUTER_ADMIN_PROFILE = "local-admin-v1";
+
+const fileRevision = (info: { dev: bigint; ino: bigint; ctimeNs: bigint }) =>
+  createHash("sha256")
+    .update(`${info.dev}:${info.ino}:${info.ctimeNs}`)
+    .digest("hex");
+
+export function clearedRouterRevision(directory: string) {
+  try {
+    const info = lstatSync(join(directory, "router-clear"), { bigint: true });
+    if (
+      !info.isFile() ||
+      info.nlink !== 1n ||
+      (info.mode & 0o077n) !== 0n ||
+      (process.getuid && info.uid !== BigInt(process.getuid()))
+    )
+      throw new Error("Unsafe Router clear marker");
+    return fileRevision(info);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  }
+}
 
 export const validObserverCredential = (value: string) =>
   /^[\x21-\x7e]{16,4096}$/.test(value);
@@ -86,9 +110,7 @@ export function readRouterConfig(directory: string): RouterConfig | null {
       credential: config.credential,
       adminConfirmed: config.adminProfile === ROUTER_ADMIN_PROFILE,
       // Bind the observation to the opened file, not just its contents.
-      fileRevision: createHash("sha256")
-        .update(`${info.dev}:${info.ino}:${info.ctimeNs}`)
-        .digest("hex"),
+      fileRevision: fileRevision(info),
     };
   } finally {
     closeSync(fd);
@@ -104,25 +126,54 @@ export function writeRouterConfig(
   if (!validObserverCredential(credential) || origin.includes(credential))
     throw new Error("Invalid observer credential");
   origin = validateRouterOrigin(origin);
+  replaceRouterFile(
+    directory,
+    "router.json",
+    JSON.stringify({
+      origin,
+      credential,
+      ...(adminConfirmed ? { adminProfile: ROUTER_ADMIN_PROFILE } : {}),
+    }),
+  );
+}
+
+export function clearRouterConfig(directory: string) {
+  // Persist the unconfigured revision before removing the credential file, so
+  // interruption cannot reopen the original (never configured) revision.
+  replaceRouterFile(directory, "router-clear", "");
+  try {
+    unlinkSync(join(directory, "router.json"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  syncDirectory(directory);
+}
+
+function syncDirectory(directory: string) {
+  const parent = openSync(
+    directory,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    fsyncSync(parent);
+  } finally {
+    closeSync(parent);
+  }
+}
+
+function replaceRouterFile(directory: string, name: string, contents: string) {
   const temporary = join(directory, `.router-${randomUUID()}.tmp`);
   const fd = openSync(temporary, "wx", 0o600);
   try {
     try {
-      writeFileSync(
-        fd,
-        JSON.stringify({
-          origin,
-          credential,
-          ...(adminConfirmed ? { adminProfile: ROUTER_ADMIN_PROFILE } : {}),
-        }),
-        { flush: true },
-      );
+      writeFileSync(fd, contents, { flush: true });
     } finally {
       closeSync(fd);
     }
-    renameSync(temporary, join(directory, "router.json"));
+    renameSync(temporary, join(directory, name));
   } catch (error) {
     unlinkSync(temporary);
     throw error;
   }
+  syncDirectory(directory);
 }

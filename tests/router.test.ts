@@ -9,6 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
   chmodSync,
+  existsSync,
   statSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -1053,7 +1054,8 @@ describe("Router observer", () => {
         expect(rejected.statusCode).toBe(400);
         expect(rejected.body).not.toContain(credential);
       }
-      expect((await read()).json().settingsRevision).toBe("");
+      const initialRevision = (await read()).json().settingsRevision;
+      expect(initialRevision).toBe("");
       const saved = await save();
       expect(saved.statusCode).toBe(204);
       expect(saved.body).toBe("");
@@ -1110,6 +1112,24 @@ describe("Router observer", () => {
       expect(JSON.parse(readFileSync(file, "utf8"))).not.toHaveProperty(
         "adminProfile",
       );
+      const cleared = spawnSync(
+        process.execPath,
+        ["server/router-cli.ts", "clear"],
+        {
+          env: { HOME: dir, CONSOLE_STATE_DIR: dir },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      expect(cleared.status).toBe(0);
+      expect(existsSync(file)).toBe(false);
+      const unconfigured = (await read()).json();
+      expect(unconfigured.status).toBe("unconfigured");
+      expect(unconfigured.settingsRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(
+        (await save({ ...payload, revision: initialRevision })).statusCode,
+      ).toBe(409);
+      expect(existsSync(file)).toBe(false);
       await app.inject({
         method: "POST",
         url: "/api/logout",

@@ -1,15 +1,22 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
+export type ObserverSaveState =
+  "pending" | "saved" | "conflict" | "uncertain" | null;
+
 export default function RouterSettings({
   origin,
   revision,
   reconcile,
   expired,
+  reportSave,
+  editBlocked,
 }: {
   origin: string | null;
   revision: string;
   reconcile: () => void;
   expired: () => void;
+  reportSave: (state: ObserverSaveState) => void;
+  editBlocked: boolean;
 }) {
   const [draft, setDraft] = useState<{
     origin: string;
@@ -23,7 +30,7 @@ export default function RouterSettings({
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft || active.current) return;
+    if (!draft || active.current || editBlocked) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const body = JSON.stringify({
@@ -37,6 +44,7 @@ export default function RouterSettings({
     active.current = controller;
     setSaving(true);
     setMessage("");
+    reportSave("pending");
     let update = false;
     try {
       const response = await fetch("/api/router/settings", {
@@ -53,27 +61,20 @@ export default function RouterSettings({
         return;
       }
       if (response.status === 400) {
+        reportSave(null);
         setMessage(
           "Enter an exact local Router origin and a valid observer key.",
         );
         secret.focus();
         return;
       }
-      if (response.status === 204)
-        setMessage(
-          "Observer settings saved in this Console. Select Refresh Router to verify the connection.",
-        );
-      else if (response.status === 409)
-        setMessage(
-          "Observer settings changed elsewhere. Review the current connection before editing again.",
-        );
+      if (response.status === 204) reportSave("saved");
+      else if (response.status === 409) reportSave("conflict");
       else throw new Error("Unconfirmed save");
       update = true;
     } catch {
       if (!controller.signal.aborted) {
-        setMessage(
-          "Console could not confirm the save. Check the current connection before entering a key again.",
-        );
+        reportSave("uncertain");
         update = true;
       }
     } finally {
@@ -93,9 +94,10 @@ export default function RouterSettings({
         type="button"
         ref={toggle}
         aria-expanded={draft !== null}
-        aria-disabled={saving}
+        aria-disabled={saving || editBlocked}
         onClick={() => {
-          if (saving) return;
+          if (saving || editBlocked) return;
+          reportSave(null);
           setMessage("");
           setDraft(draft ? null : { origin: origin ?? "", revision });
         }}

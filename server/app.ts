@@ -12,6 +12,7 @@ import { openState } from "./state.ts";
 import { parseProjectProfile } from "./project-profile.ts";
 import { createRouterObserver, RouterRefreshBusy } from "./router.ts";
 import {
+  clearedRouterRevision,
   readRouterConfig,
   validateRouterOrigin,
   validObserverCredential,
@@ -579,7 +580,11 @@ export async function createApp(options: AppOptions) {
         )
           return reply.code(401).send({ error: "Login required" });
         const previous = readRouterConfig(options.stateDirectory);
-        if (input.revision !== (previous?.fileRevision ?? ""))
+        if (
+          input.revision !==
+          (previous?.fileRevision ??
+            clearedRouterRevision(options.stateDirectory))
+        )
           return reply.code(409).send({ error: "Observer settings changed" });
         writeRouterConfig(
           options.stateDirectory,

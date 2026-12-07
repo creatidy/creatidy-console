@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { RouterView } from "../server/router.ts";
 import { useNavigationFocus } from "./useNavigationFocus.ts";
-import RouterSettings from "./RouterSettings.tsx";
+import RouterSettings, { type ObserverSaveState } from "./RouterSettings.tsx";
 
 type ReadIntent = "passive" | "retry" | "refresh";
 
@@ -33,6 +33,16 @@ const summaries: Record<RouterView["status"], string> = {
 const busyInstruction =
   "Router did not queue a refresh. Check Router status if unavailable, then retry the refresh.";
 
+const saveMessages: Record<Exclude<ObserverSaveState, null>, string> = {
+  pending: "Saving Router observer settings.",
+  saved:
+    "Observer settings saved in this Console. Select Refresh Router to verify the connection.",
+  conflict:
+    "Observer settings changed elsewhere. Review the current connection before editing again.",
+  uncertain:
+    "Console could not confirm the save. The observer settings may have changed. Check the current connection and use Refresh Router to verify it before editing again.",
+};
+
 function staleCount(view: RouterView | null) {
   return (
     view?.facts?.resources.filter((resource) => resource.freshness === "stale")
@@ -49,6 +59,7 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [factsOpen, setFactsOpen] = useState(false);
   const [announcement, setAnnouncement] = useState("");
+  const [saveState, setSaveState] = useState<ObserverSaveState>(null);
   const busyAnnouncementPending = useRef(false);
   const lastAnnouncement = useRef("");
   const active = useRef<AbortController | null>(null);
@@ -200,6 +211,9 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       active.current?.abort();
       active.current = null;
       setAnnouncement("");
+      setSaveState((previous) =>
+        previous === "pending" ? "uncertain" : previous,
+      );
       setView(null);
       setActivity(null);
     };
@@ -258,12 +272,22 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               ? "Refresh Router"
               : "Retry Router status"}
       </button>
+      <p role="status" aria-label="Router settings save status">
+        {view && saveState ? saveMessages[saveState] : ""}
+      </p>
+      {view && saveState === "uncertain" && activity === null && (
+        <button type="button" onClick={() => setSaveState(null)}>
+          Dismiss save warning
+        </button>
+      )}
       {view?.settingsRevision !== undefined && (
         <RouterSettings
           origin={view.origin}
           revision={view.settingsRevision}
           reconcile={() => void load("retry")}
           expired={expired}
+          reportSave={setSaveState}
+          editBlocked={saveState === "uncertain" || activity === "retry"}
         />
       )}
       {!view || activity !== null ? (

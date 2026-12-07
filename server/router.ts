@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { readRouterConfig, type RouterConfig } from "./router-config.ts";
+import {
+  clearedRouterRevision,
+  readRouterConfig,
+  type RouterConfig,
+} from "./router-config.ts";
 
 type RecordValue = Record<string, unknown>;
 type Projection = ReturnType<typeof project>;
@@ -319,6 +323,7 @@ export function createRouterObserver(
   let status: RouterStatus = "unconfigured";
   let gap: string | null = null;
   let origin: string | null = null;
+  let settingsRevision = "";
   let pending: {
     generation: number;
     promise: Promise<ReturnType<typeof view>>;
@@ -328,6 +333,8 @@ export function createRouterObserver(
     let config: RouterConfig | null;
     try {
       config = readRouterConfig(directory);
+      settingsRevision =
+        config?.fileRevision ?? clearedRouterRevision(directory);
     } catch {
       if (status !== "configuration_error") configurationGeneration++;
       status = "configuration_error";
@@ -378,7 +385,7 @@ export function createRouterObserver(
       refreshed_at: facts ? refreshedAt : null,
       last_known: status === "disconnected" && facts !== null,
       ...(consoleOrigin && status !== "configuration_error"
-        ? { settingsRevision: config?.fileRevision ?? "" }
+        ? { settingsRevision }
         : {}),
       ...(adminDestination ? { adminDestination } : {}),
     };

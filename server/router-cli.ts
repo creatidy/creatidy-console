@@ -1,8 +1,11 @@
-import { unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { openState } from "./state.ts";
-import { validateRouterOrigin, writeRouterConfig } from "./router-config.ts";
+import {
+  clearRouterConfig,
+  validateRouterOrigin,
+  writeRouterConfig,
+} from "./router-config.ts";
 
 const operation = process.argv[2];
 const confirmAdmin = process.argv[4] === "--confirm-local-admin";
@@ -48,11 +51,7 @@ try {
   if (origin !== null && credential !== null) {
     writeRouterConfig(directory, origin, credential, confirmAdmin);
   } else {
-    try {
-      unlinkSync(join(directory, "router.json"));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    clearRouterConfig(directory);
   }
   db.exec("COMMIT");
 } finally {
