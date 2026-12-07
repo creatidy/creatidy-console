@@ -242,7 +242,9 @@ path under the shared self-remediation contract, and return the existing
 structured JSON verdict/result. Any HEAD/base change invalidates approval and
 requires a new counted review.
 
-REQUEST_CHANGES: understand/reproduce actionable in-scope findings, remediate
+Apply the non-approval assessment gate in `/finish-pr` before choosing a
+response to a valid current `REQUEST_CHANGES` or `COMMENT`, including reentry.
+After assessment, understand/reproduce actionable in-scope findings, remediate
 with appropriate regression evidence, validate, commit normally and push the
 SAME PR, then obtain a new whole-PR review. Never amend, squash, force-push or
 rewrite history to clean the loop. COMMENT and failed review dispatches consume

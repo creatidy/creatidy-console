@@ -503,7 +503,7 @@ describe("ported Model Intelligence workflow contract", () => {
     for (const requirement of [
       "at most 10 whole-PR review invocations per issue delivery",
       "INCLUDING the initial review, COMMENT, invalidated reviews and corrected retries",
-      "Before EVERY task dispatch reserve/persist the next review ordinal",
+      "Before EVERY whole-PR review dispatch reserve/persist the next review ordinal",
       "Reinvoking `/finish-pr`, changing phase, reviewer task, model or session MUST reuse the same delivery counter",
       "attempt bounded recovery from durable evidence; unresolved recovery is BLOCKED",
       "Without an effective exception, never dispatch review 11",
@@ -823,6 +823,108 @@ describe("ported Model Intelligence workflow contract", () => {
     expect(text(".kilo/rules/40-local-search.md")).toContain(
       "Preserve failed/COMMENT ordinals and technical attempts across reentry",
     );
+  });
+});
+
+describe("non-approval assessment contract", () => {
+  const finish = text(".kilo/command/finish-pr.md");
+  const [procedure, gate] = finish.split("## Non-Approval Assessment Gate");
+  const architect = text(".kilo/agents/review-architect.md");
+
+  test("requires current valid non-approval before remediation, including loop and reentry", () => {
+    expect(procedure).toMatch(
+      /Re-fetch PR metadata and canonical develop.*valid current `APPROVE` bypasses the architect.*valid current `REQUEST_CHANGES` or `COMMENT`, complete the assessment gate below before choosing a response.*Missing, stale or invalid reviews stay on the technical path.*5\. After assessment/u,
+    );
+    expect(procedure).toContain(
+      "first recover any outstanding non-approval under step 4 and the assessment gate before dispatching a new whole-PR review",
+    );
+    expect(gate).toContain(
+      "recorded for that exact result or dispatch a fresh foreground native `task` with `subagent_type: review-architect`",
+    );
+    expect(text(".kilo/command/loop.md")).toContain(
+      "Apply the non-approval assessment gate in `/finish-pr` before choosing a response",
+    );
+    expect(text(".kilo/command/review-pr.md")).not.toContain(
+      "review-architect",
+    );
+  });
+
+  test("rejects stale subjects and incomplete advice on dispatch and recovery", () => {
+    for (const requirement of [
+      "After the architect returns and before using saved advice",
+      "read the actual local branch and HEAD and require a clean checkout on the selected PR branch at the frozen HEAD",
+      "same open, unmerged Console PR with the same head/base refs and frozen SHAs",
+      "On mismatch do not use the assessment",
+      "ordinal, SHAs and verdict, field types, dispositions and unique references to the original review",
+      "Require coverage of every finding and every material COMMENT concern",
+      "Accept empty assessments only when there are no concerns to assess",
+      "Technically prevented or incomplete coverage is not usable",
+      "beside the unchanged original review and its ordinal",
+      "apply bounded recovery on the same frozen review and report `BLOCKED`",
+      "does not consume a whole-PR review ordinal; never bypass the gate with parent self-assessment or a new whole-PR review",
+    ])
+      expect(gate).toContain(requirement);
+  });
+
+  test.each([
+    [
+      "IN_SCOPE_FIX",
+      "Recommend a fix only within accepted scope and existing authority",
+      "follows step 5's remediation and review-budget gates",
+    ],
+    [
+      "NO_MATERIAL_FINDING",
+      "verify whether acceptance covers it",
+      "Out-of-mandate or immaterial concerns do not justify patches",
+    ],
+    [
+      "NEEDS_EVIDENCE",
+      "identify the gap and a concrete next check within existing authority",
+      "`NEEDS_EVIDENCE` must name verified evidence, an unresolved gap and a concrete next check",
+    ],
+    [
+      "OWNER_DECISION_NEEDED",
+      "state the exact choice, materially distinct options and consequences",
+      "a genuine Class B owner decision follows the shared escalation contract",
+    ],
+  ])(
+    "%s remains evidence-based advice",
+    (disposition, roleGuard, gateGuard) => {
+      expect(architect).toContain(disposition);
+      expect(architect).toContain(roleGuard);
+      expect(gate).toContain(gateGuard);
+      expect(gate).toContain(
+        "Advice does not change the review verdict or acceptance, grant new authority, or replace independent approval",
+      );
+    },
+  );
+
+  test("the architect checks shared causes using deny-by-default read access", () => {
+    expect(architect).toContain(
+      "Distinguish a local defect from symptoms of a shared cause",
+    );
+    expect(architect).toContain(
+      "Name the owning boundary and the smallest coherent correction there",
+    );
+    const header = readFileSync(
+      resolve(root, ".kilo/agents/review-architect.md"),
+      "utf8",
+    ).split("---")[1];
+    expect(header).toContain("mode: subagent");
+    expect(header).toContain(
+      'permission:\n  "*": deny\n  read:\n    "*": allow\n    "*.env*": deny\n    "*.task_progress.md": deny',
+    );
+    expect(
+      header.match(/^\s*[^\n]+: allow$/gmu)?.map((line) => line.trim()),
+    ).toEqual([
+      '"*": allow',
+      "glob: allow",
+      "grep: allow",
+      '"forgejo-mcp_get_issue_by_index": allow',
+      '"forgejo-mcp_list_issue_comments": allow',
+      '"forgejo-mcp_get_pull_request_by_index": allow',
+      '"forgejo-mcp_get_commit_statuses": allow',
+    ]);
   });
 });
 

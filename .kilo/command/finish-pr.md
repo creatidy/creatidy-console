@@ -19,14 +19,14 @@ default, unless a bounded owner exception is effective under
 INCLUDING the initial review, COMMENT, invalidated reviews and corrected
 retries. Before the first review verify `.task_progress.md` is Git-locally
 excluded, then append a delivery ledger keyed by issue/PR (and `/loop`
-invocation ID if applicable). Before EVERY task dispatch reserve/persist the
-next review ordinal, frozen SHAs and pending result. Record returned verdict,
-remediation commits and checks. Reinvoking `/finish-pr`, changing phase,
-reviewer task, model or session MUST reuse the same delivery counter, not
-initialize zero. If prior dispatch/count recovery is ambiguous or unavailable,
-attempt bounded recovery from durable evidence; unresolved recovery is BLOCKED.
-Do not erase history or reset a stopped delivery; STOP_REVISE still requires an
-explicit owner decision, not a new PR/name.
+invocation ID if applicable). Before EVERY whole-PR review dispatch
+reserve/persist the next review ordinal, frozen SHAs and pending result. Record
+returned verdict, remediation commits and checks. Reinvoking `/finish-pr`,
+changing phase, reviewer task, model or session MUST reuse the same delivery
+counter, not initialize zero. If prior dispatch/count recovery is ambiguous or
+unavailable, attempt bounded recovery from durable evidence; unresolved recovery
+is BLOCKED. Do not erase history or reset a stopped delivery; STOP_REVISE still
+requires an explicit owner decision, not a new PR/name.
 
 Apply `.kilo/rules/30-implementation-discipline.md` throughout: classify Class A
 engineering/execution versus Class B owner decisions before returning control.
@@ -57,7 +57,9 @@ decision contract; equivalent review execution choices are autonomous.
    requires bounded diagnosis and an available authorized independent path,
    never permission to self-review, expand permissions or add an external
    service.
-3. Spawn a fresh foreground native `task` with `subagent_type: pr-reviewer`,
+3. On reentry, first recover any outstanding non-approval under step 4 and the
+   assessment gate before dispatching a new whole-PR review. Otherwise spawn a
+   fresh foreground native `task` with `subagent_type: pr-reviewer`,
    `background: false`, no `task_id`. Supply only PR URL/number, exact expected
    HEAD/base and whole-PR review instructions with this checkout path and
    neutral execution/evidence locations if isolation is needed. Do not supply
@@ -66,8 +68,8 @@ decision contract; equivalent review execution choices are autonomous.
    status and test adequacy; it is not required to rerun the full CI suite.
    Targeted tests are optional for material investigations; unavailable optional
    checks alone do not require COMMENT. Parse its JSON and require the exact
-   frozen SHAs and valid field types/verdict. Consume returned findings
-   directly. Recheck local HEAD/clean status; a changed or dirty checkout
+   frozen SHAs and valid field types/verdict. Record the original result
+   unchanged. Recheck local HEAD/clean status; a changed or dirty checkout
    invalidates review.
 4. Re-fetch PR metadata and canonical develop. APPROVE with empty findings,
    matching current HEAD/base SHAs, clean checkout, successful required
@@ -79,13 +81,21 @@ decision contract; equivalent review execution choices are autonomous.
    shared technical attempt/time limit and effective review ceiling, not an
    identical retry. BLOCKED only when no authorized path/budget remains. Never
    retry on a new session/model alone.
-5. REQUEST_CHANGES: first check findings against accepted scope and authority.
-   Genuine incompatible acceptance, architecture or material scope decisions
-   yield OWNER_DECISION_NEEDED with concrete alternatives. Otherwise reproduce
-   each actionable finding. Before patching check the remaining delivery budget;
-   at the effective ceiling return STOP_REVISE without patches that cannot
-   receive a fresh review. Remediate all in scope and add regression tests.
-   Classify each as direct incomplete remediation or genuinely new semantic/
+
+   A valid current `APPROVE` bypasses the architect. For a valid current
+   `REQUEST_CHANGES` or `COMMENT`, complete the assessment gate below before
+   choosing a response. Missing, stale or invalid reviews stay on the technical
+   path above; a valid `COMMENT` describing an evidence or infrastructure gap is
+   not itself an implementation finding.
+
+5. After assessment, handle `REQUEST_CHANGES` or an evidenced defect from
+   `COMMENT`: first check findings against accepted scope and authority. Genuine
+   incompatible acceptance, architecture or material scope decisions yield
+   OWNER_DECISION_NEEDED with concrete alternatives. Otherwise reproduce each
+   actionable finding. Before patching check the remaining delivery budget; at
+   the effective ceiling return STOP_REVISE without patches that cannot receive
+   a fresh review. Remediate all in scope and add regression tests. Classify
+   each as direct incomplete remediation or genuinely new semantic/
    architectural defect; record that distinction and the reviewed HEAD/verdict.
 6. Run focused validation and full `make check`; inspect status, intended diff,
    full base delta, whitespace and recent commit style. Verify configured and
@@ -102,13 +112,15 @@ decision contract; equivalent review execution choices are autonomous.
    semantic/architectural defects in producer/consumer contracts. Never reset
    the issue delivery's review count or patch indefinitely. The ceiling is not a
    target: stop as soon as an owner decision is clearly required.
-8. COMMENT or failed dispatch: distinguish review finding, review infrastructure
-   failure and reviewer disagreement/uncertainty. Infrastructure failure is not
-   an implementation defect. Diagnose, change environment/strategy and
-   automatically use another available authorized independent reviewer/tool path
-   under step 4 and the shared contract. Keep failed/COMMENT ordinals; the next
-   materially different whole-PR attempt uses the next ordinal. Resolve judgment
-   from evidence within budget; uncertainty alone is not an owner decision.
+8. For remaining `COMMENT` concerns after assessment, or a failed review
+   dispatch on the technical path: distinguish review finding, review
+   infrastructure failure and reviewer disagreement/uncertainty. Infrastructure
+   failure is not an implementation defect. Diagnose, change
+   environment/strategy and automatically use another available authorized
+   independent reviewer/tool path under step 4 and the shared contract. Keep
+   failed/COMMENT ordinals; the next materially different whole-PR attempt uses
+   the next ordinal. Resolve judgment from evidence within budget; uncertainty
+   alone is not an owner decision.
 
 Return one final report: issue/PR URLs, every reviewed HEAD/base/verdict, review
 ordinals, remediation commits, final exact HEAD, validation/limitations and
@@ -120,5 +132,48 @@ promotion. When reused by `/loop`, READY_TO_MERGE is internal; map
 OWNER_DECISION_NEEDED to STOP_AND_ASK and stop the entire invocation. Other
 blockers/bounds terminate the loop too, never skip to another issue.
 Merge/completion remain loop.md's procedure.
+
+## Non-Approval Assessment Gate
+
+Reuse this gate when `/loop` uses FINISH and on reentry with an outstanding
+current non-approval, before any patch, escalation or new review. Recover the
+original result and ordinal from the delivery ledger. Use valid advice already
+recorded for that exact result or dispatch a fresh foreground native `task` with
+`subagent_type: review-architect`. Pass the unchanged review JSON, ordinal,
+assigned reviewer mandate, selected issue and accepted criteria, PR and frozen
+HEAD/base/merge base, plus relevant frozen diff excerpts and source pointers for
+Console's implementation, contracts and decisions. Do not pass a desired
+outcome. Do not edit or switch branches while assessment runs.
+
+After the architect returns and before using saved advice, repeat currentness
+checks: read the actual local branch and HEAD and require a clean checkout on
+the selected PR branch at the frozen HEAD. Refresh canonical PR metadata and
+`develop`; require the same open, unmerged Console PR with the same head/base
+refs and frozen SHAs. Remote or echoed SHAs do not establish local currentness.
+On mismatch do not use the assessment; follow step 4's stale-candidate recovery.
+On reentry verify that the adopted issue scope and criteria still match the
+assessment inputs against canonical evidence.
+
+Validate the structured advice against the agent contract, including echoed
+ordinal, SHAs and verdict, field types, dispositions and unique references to
+the original review. Require coverage of every finding and every material
+COMMENT concern, including those judged immaterial or outside the mandate.
+`NEEDS_EVIDENCE` must name verified evidence, an unresolved gap and a concrete
+next check. Accept empty assessments only when there are no concerns to assess.
+Technically prevented or incomplete coverage is not usable, even if the JSON is
+valid. In the existing excluded ledger record advice and technical attempts
+beside the unchanged original review and its ordinal. Missing, invalid or
+incomplete advice is a Class A failure: apply bounded recovery on the same
+frozen review and report `BLOCKED` if authorized paths are exhausted. The
+assessment does not consume a whole-PR review ordinal; never bypass the gate
+with parent self-assessment or a new whole-PR review.
+
+Verify cited evidence before relying on advice. Out-of-mandate or immaterial
+concerns do not justify patches. Obtain available evidence within existing
+authority before acting on an unresolved concern. An evidenced in-scope defect
+follows step 5's remediation and review-budget gates; a genuine Class B owner
+decision follows the shared escalation contract. Advice does not change the
+review verdict or acceptance, grant new authority, or replace independent
+approval. Standalone `/review-pr` remains unchanged.
 
 <!-- Adapted from Model Intelligence 013cbb43e11d7f698d359db5a456d26d8075e34e: Console identity and product-contract context; see NOTICE. -->
