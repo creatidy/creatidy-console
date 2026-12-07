@@ -138,18 +138,18 @@ for first owner setup, with those same variables set. For every start use:
 ```
 
 Open the exact recorded origin on the same machine, complete owner setup on the
-first run and sign in. Stop the foreground server before switching builds. Use
-the existing Router CLI described below; no Kernel addon, descriptor, MI service
-or MI file is required. Router credentials come from Router's scoped observer
-administration, never from Console setup. In a shared browser profile, use
-different hostnames for Console and Router administration, even if the optional
-administration link is disabled. For example, use `localhost` for Console and
-`127.0.0.1` for Router administration when Router supports that address.
-Different ports do not isolate cookies. Keep both listeners on loopback and use
-each application's configured origin. Loopback HTTP requires a trusted host and
-is not confidential from untrusted local users or processes. No proxies, LAN
-exposure, remote clients or publication are covered; do not use `make preview`
-to run the installed app.
+first run and sign in. Stop the foreground server before switching builds. Set
+up observation in the Router panel as described below; no Kernel addon,
+descriptor, MI service or MI file is required. Router credentials come from
+Router's scoped observer administration, never from Console setup. In a shared
+browser profile, use different hostnames for Console and Router administration,
+even if the optional administration link is disabled. For example, use
+`localhost` for Console and `127.0.0.1` for Router administration when Router
+supports that address. Different ports do not isolate cookies. Keep both
+listeners on loopback and use each application's configured origin. Loopback
+HTTP requires a trusted host and is not confidential from untrusted local users
+or processes. No proxies, LAN exposure, remote clients or publication are
+covered; do not use `make preview` to run the installed app.
 
 ### Update and Rollback
 
@@ -365,17 +365,28 @@ fresh setup authority. The application cannot detect a clock change that occurs
 entirely between observations. Keep the host clock reliable.
 
 For the Router-only observer, first obtain a separately scoped Router observer
-credential using Router's own administration. Keep that credential in a
-protected owner-only file on the trusted host, then run
+key using Router's own administration. In the signed-in, local Console, select
+**Set up Router observer** (or **Edit observer settings**). Enter the exact
+Router origin, such as `http://127.0.0.1:8000`, and the observer key. Do not
+enter an admin, worker, or inference credential or save the key in browser
+autofill. **Save observer settings** writes to the running Console's active
+state; no CLI, state path or restart is needed. **Refresh Router** verifies the
+saved connection with an observation. A save is not verification; a denied or
+unavailable observation does not prevent correcting the saved settings. After an
+interrupted save, review the currently displayed configuration before editing
+again.
+
+For local maintenance, the equivalent CLI accepts a private key file:
 `node server/router-cli.ts set http://127.0.0.1:PORT < /path/to/observer-key`.
 The command reads the key from standard input, not an argument, and never sends
 it to the browser. Only exact `127.0.0.1` or `[::1]` origins are accepted in
 this initial adapter; HTTPS uses normal certificate verification. Loopback HTTP
 trusts local processes and is not confidential from untrusted local observers.
-Use `node server/router-cli.ts clear` to remove the connection. The private
-`router.json` stores the key in the owner-only state directory; protect backups
-and revoke the observer key at Router if compromised. Refresh explicitly from
-the signed-in view. Snapshot/replay are read-only producer operations, not
+With the explicit active state path, `node server/router-cli.ts clear` removes
+the connection, including an invalid file that the GUI will not overwrite. The
+private `router.json` stores the key in the owner-only state directory; protect
+backups and revoke the observer key at Router if compromised. Refresh explicitly
+from the signed-in view. Snapshot/replay are read-only producer operations, not
 inference or collector refresh. The in-memory projection is disposable; it may
 show labeled last-known data on disconnect and is cleared on denial or invalid
 configuration. Each displayed group is capped at 200 entries and each resource
@@ -391,10 +402,44 @@ page on the same Router listener. See the
 `--confirm-local-admin` after the origin and provide the observer key on
 standard input as before. Old settings keep the observer working without a link;
 rerunning `set` without the flag removes the confirmation. Reverify after
-changing the Router build or listener. Console must also use a distinct local
-browser hostname (for example, `localhost` for Console and `127.0.0.1` for
-Router on the same machine). Different ports alone do not isolate cookies.
-Refresh the observer explicitly after configuration.
+changing the Router build or listener. Saving settings in the GUI also removes
+that confirmation; observing a snapshot does not verify administration. Console
+must also use a distinct local browser hostname (for example, `localhost` for
+Console and `127.0.0.1` for Router on the same machine). Different ports alone
+do not isolate cookies. Refresh the observer explicitly after configuration.
+
+### Recover the Console Owner Password
+
+Recovery requires local shell access as the OS user that owns the existing
+private Console state. It is not available over HTTP and does not reset a Router
+or other producer account. Stop Console and verify its recorded active app path
+and absolute `CONSOLE_STATE_DIR`. Use the same state directory, not a new one or
+an older backup. Run from the active app directory (`$APP`) in a trusted Bash
+terminal with that path exported:
+
+```bash
+(
+  set +x
+  set +a
+  cd "${APP:?set the active app path}" || exit 1
+  export CONSOLE_STATE_DIR="${CONSOLE_STATE_DIR:?set the active state path}"
+  unset new_owner_password confirmation
+  IFS= read -r -s -p 'New Console owner password: ' new_owner_password || exit 1
+  printf '\n'
+  IFS= read -r -s -p 'Confirm new password: ' confirmation || exit 1
+  printf '\n'
+  [[ "$new_owner_password" == "$confirmation" ]] || { printf '%s\n' 'Passwords do not match.' >&2; exit 1; }
+  printf '%s\n' "$new_owner_password" | node server/bootstrap.ts recover-owner
+)
+```
+
+The command refuses an absent state directory or missing owner and reads the new
+password from private standard input, not an argument or environment variable.
+It replaces the existing owner's password, revokes all Console sessions and
+rotates the signing key in one transaction. Other Console configuration, the
+observer key and the command journal stay in place. After success, start Console
+with the same settings and sign in with the new password. Do not use this
+procedure as a substitute for revoking a compromised key in Router.
 
 For a consistent backup stop the server and copy the complete owner-only state
 directory into protected storage. Restoring old state can resurrect revoked

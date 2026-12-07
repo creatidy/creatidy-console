@@ -121,11 +121,26 @@ are rejected rather than silently interpreted.
 
 The initial Router observer adapter accepts only explicitly configured literal
 loopback IP origins, not DNS names or arbitrary URLs. It does not follow
-redirects, and HTTPS uses normal certificate verification. A locally supplied
-observer key is stored in a separate owner-only file, never in browser assets,
-URLs or logs. The adapter has fixed snapshot/replay paths and bounded requests;
-it clears cached observations on denied credentials, invalid configuration or
-unsupported responses. A trusted local host and filesystem remain assumptions.
+redirects, and HTTPS uses normal certificate verification. The local settings
+form sends an observer key only to the same-origin Console as a write-only
+input. Saving requires an authenticated current owner, loopback listener and
+origin, and the exact Origin and Host checks. It replaces the existing
+configuration only at the observed revision and clears the separate admin-link
+confirmation. The observer key is stored in an owner-only file, never returned
+to the browser or written to URLs, logs or diagnostic responses. Verification
+uses the existing explicit Router refresh, not an administration probe. The
+adapter has fixed snapshot/replay paths and bounded requests; it clears cached
+observations on denied credentials, invalid configuration or unsupported
+responses. A trusted local host and filesystem remain assumptions.
+
+Owner password recovery is a local maintenance operation using the OS owner's
+existing state access and the same Argon2id policy as setup. It requires the
+explicit active state directory and has no HTTP endpoint. Password replacement,
+session deletion and signing-key rotation commit together. Stop the server
+before recovery and restart it after; a process left running cannot create
+sessions under the replaced signing key. Recovery does not undo in-flight or
+completed producer effects, change producer credentials, or repair a missing or
+corrupt database.
 
 ## Application Security Requirements
 

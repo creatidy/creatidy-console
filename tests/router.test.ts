@@ -9,6 +9,8 @@ import {
   symlinkSync,
   writeFileSync,
   chmodSync,
+  existsSync,
+  statSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -984,6 +986,160 @@ describe("Router observer", () => {
     expect(cleared.status).toBe(0);
     expect(cleared.stdout).not.toContain(credential);
     expect(createRouterObserver(dir).view().status).toBe("unconfigured");
+  });
+
+  it("saves only current, authorized local observer settings and verifies only on refresh", async () => {
+    const router = await upstream();
+    const dir = directory();
+    const state = openState(dir);
+    state.db
+      .prepare("INSERT INTO owner (id, password_hash) VALUES (1, ?)")
+      .run(await hash(password));
+    state.db.close();
+    const app = await createApp({ stateDirectory: dir, origin });
+    try {
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      expect(login.statusCode).toBe(200);
+      const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+      const auth = { ...headers, cookie };
+      const payload = { origin: router.origin, credential, revision: "" };
+      const save = (
+        input = payload,
+        requestHeaders: Record<string, string> = auth,
+      ) =>
+        app.inject({
+          method: "POST",
+          url: "/api/router/settings",
+          headers: requestHeaders,
+          payload: input,
+        });
+      const read = () =>
+        app.inject({ method: "GET", url: "/api/router", headers: auth });
+      expect((await save()).statusCode).toBe(403); // No local listener yet.
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      expect((await save(payload, headers)).statusCode).toBe(401);
+      expect(
+        (
+          await save(payload, {
+            host: headers.host,
+            cookie,
+            "content-type": "application/json",
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (await save(payload, { ...auth, origin: "https://different.example" }))
+          .statusCode,
+      ).toBe(403);
+      expect(
+        (await save(payload, { ...auth, host: "other.example" })).statusCode,
+      ).toBe(403);
+      expect(
+        (await save(payload, { ...auth, "sec-fetch-site": "same-site" }))
+          .statusCode,
+      ).toBe(403);
+      for (const invalid of [
+        { ...payload, origin: "http://localhost:1234" },
+        { ...payload, origin: `${router.origin}/admin` },
+        { ...payload, credential: "invalid credential" },
+        { ...payload, credential: "x".repeat(4097) },
+        { ...payload, adminProfile: ROUTER_ADMIN_PROFILE },
+      ]) {
+        const rejected = await save(invalid);
+        expect(rejected.statusCode).toBe(400);
+        expect(rejected.body).not.toContain(credential);
+      }
+      const initialRevision = (await read()).json().settingsRevision;
+      expect(initialRevision).toBe("");
+      const saved = await save();
+      expect(saved.statusCode).toBe(204);
+      expect(saved.body).toBe("");
+      expect(router.calls).toHaveLength(0);
+      const file = join(dir, "router.json");
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        origin: router.origin,
+        credential,
+      });
+      const current = await read();
+      expect(current.json()).toMatchObject({
+        status: "configured",
+        facts: null,
+        origin: router.origin,
+      });
+      expect(current.body).not.toContain(credential);
+      expect((await save()).statusCode).toBe(409);
+      router.setMode("denied");
+      const refresh = () =>
+        app.inject({
+          method: "POST",
+          url: "/api/router/refresh",
+          headers: auth,
+          payload: {},
+        });
+      expect((await refresh()).json().status).toBe("denied");
+      router.setMode("normal");
+      expect((await refresh()).json().status).toBe("connected");
+      expect((await read()).json().adminDestination).toBeUndefined();
+      expect(
+        router.calls.map(({ method, url, auth }) => [method, url, auth]),
+      ).toEqual([
+        ["GET", "/observer/v1/snapshot", `Bearer ${credential}`],
+        ["GET", "/observer/v1/snapshot", `Bearer ${credential}`],
+      ]);
+      writeConfig(dir, router.origin, ROUTER_ADMIN_PROFILE);
+      expect(
+        (await save({ ...payload, revision: current.json().settingsRevision }))
+          .statusCode,
+      ).toBe(409);
+      expect(
+        (
+          await save({
+            ...payload,
+            revision: (await read()).json().settingsRevision,
+          })
+        ).statusCode,
+      ).toBe(204);
+      expect((await read()).json()).toMatchObject({
+        status: "configured",
+        facts: null,
+      });
+      expect(JSON.parse(readFileSync(file, "utf8"))).not.toHaveProperty(
+        "adminProfile",
+      );
+      const cleared = spawnSync(
+        process.execPath,
+        ["server/router-cli.ts", "clear"],
+        {
+          env: { HOME: dir, CONSOLE_STATE_DIR: dir },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      expect(cleared.status).toBe(0);
+      expect(existsSync(file)).toBe(false);
+      const unconfigured = (await read()).json();
+      expect(unconfigured.status).toBe("unconfigured");
+      expect(unconfigured.settingsRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect(
+        (await save({ ...payload, revision: initialRevision })).statusCode,
+      ).toBe(409);
+      expect(existsSync(file)).toBe(false);
+      await app.inject({
+        method: "POST",
+        url: "/api/logout",
+        headers: auth,
+        payload: {},
+      });
+      expect((await save()).statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
   });
 
   it("keeps Router usable when a connected Kernel read fails", async () => {

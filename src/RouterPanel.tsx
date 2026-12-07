@@ -1,12 +1,19 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import type { RouterView } from "../server/router.ts";
 import { useNavigationFocus } from "./useNavigationFocus.ts";
+import RouterSettings, { type ObserverSaveState } from "./RouterSettings.tsx";
 
 type ReadIntent = "passive" | "retry" | "refresh";
 
 const descriptions: Record<RouterView["status"], string> = {
-  unconfigured:
-    "Not configured. Add a local observer connection using the Console command line.",
+  unconfigured: "No Router observer connection is saved in this Console.",
   configured:
     "Configured, but not yet observed. Refresh to request a snapshot.",
   connected:
@@ -33,6 +40,16 @@ const summaries: Record<RouterView["status"], string> = {
 const busyInstruction =
   "Router did not queue a refresh. Check Router status if unavailable, then retry the refresh.";
 
+const saveMessages: Record<Exclude<ObserverSaveState, null>, string> = {
+  pending: "Saving Router observer settings.",
+  saved:
+    "Observer settings saved in this Console. Select Refresh Router to verify the connection.",
+  conflict:
+    "Observer settings changed elsewhere. Review the current connection before editing again.",
+  uncertain:
+    "Console could not confirm the save. The observer settings may have changed. Check the current connection and use Refresh Router to verify it before editing again.",
+};
+
 function staleCount(view: RouterView | null) {
   return (
     view?.facts?.resources.filter((resource) => resource.freshness === "stale")
@@ -40,7 +57,15 @@ function staleCount(view: RouterView | null) {
   );
 }
 
-export default function RouterPanel({ expired }: { expired: () => void }) {
+export default function RouterPanel({
+  expired,
+  saveState,
+  setSaveState,
+}: {
+  expired: () => void;
+  saveState: ObserverSaveState;
+  setSaveState: Dispatch<SetStateAction<ObserverSaveState>>;
+}) {
   const [view, setView] = useState<
     (RouterView & { refreshUnconfirmed: boolean }) | null
   >(null);
@@ -181,7 +206,11 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
     if (
       foreground ||
       (!active.current &&
-        (readFailed || view?.facts || view?.origin || view?.gap))
+        (readFailed ||
+          view?.facts ||
+          view?.origin ||
+          view?.gap ||
+          view?.settingsRevision !== undefined))
     )
       void load();
   });
@@ -220,7 +249,11 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       <h2 id="router-heading" tabIndex={-1} ref={navigation.fallback}>
         Router observer
       </h2>
-      <div className="visually-hidden" role="status">
+      <div
+        className="visually-hidden"
+        role="status"
+        aria-label="Router observation status"
+      >
         {announcement}
       </div>
       {readFailed && activity === null && (
@@ -250,6 +283,24 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
               ? "Refresh Router"
               : "Retry Router status"}
       </button>
+      <p role="status" aria-label="Router settings save status">
+        {view && saveState ? saveMessages[saveState] : ""}
+      </p>
+      {view && saveState === "uncertain" && activity === null && (
+        <button type="button" onClick={() => setSaveState(null)}>
+          Dismiss save warning
+        </button>
+      )}
+      {view?.settingsRevision !== undefined && (
+        <RouterSettings
+          origin={view.origin}
+          revision={view.settingsRevision}
+          reconcile={() => void load("retry")}
+          expired={expired}
+          reportSave={setSaveState}
+          editBlocked={saveState === "uncertain" || activity === "retry"}
+        />
+      )}
       {!view || activity !== null ? (
         !readFailed || activity !== null ? (
           <p>Checking connection configuration and session.</p>

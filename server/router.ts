@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { readRouterConfig, type RouterConfig } from "./router-config.ts";
+import {
+  clearedRouterRevision,
+  readRouterConfig,
+  type RouterConfig,
+} from "./router-config.ts";
 
 type RecordValue = Record<string, unknown>;
 type Projection = ReturnType<typeof project>;
@@ -319,6 +323,7 @@ export function createRouterObserver(
   let status: RouterStatus = "unconfigured";
   let gap: string | null = null;
   let origin: string | null = null;
+  let settingsRevision = "";
   let pending: {
     generation: number;
     promise: Promise<ReturnType<typeof view>>;
@@ -328,6 +333,8 @@ export function createRouterObserver(
     let config: RouterConfig | null;
     try {
       config = readRouterConfig(directory);
+      settingsRevision =
+        config?.fileRevision ?? clearedRouterRevision(directory);
     } catch {
       if (status !== "configuration_error") configurationGeneration++;
       status = "configuration_error";
@@ -358,14 +365,13 @@ export function createRouterObserver(
   }
   function view() {
     const config = configuration();
-    const consoleOrigin =
-      config?.adminConfirmed && status === "connected"
-        ? localConsoleOrigin?.()
-        : null;
+    const consoleOrigin = localConsoleOrigin?.();
     // Cookies are scoped to the host, not the port. Both origins must also
     // belong to the same trusted local browser/Console topology.
     const adminDestination =
       consoleOrigin &&
+      config?.adminConfirmed &&
+      status === "connected" &&
       origin &&
       new URL(consoleOrigin).hostname !== new URL(origin).hostname
         ? `${origin}/admin`
@@ -378,6 +384,9 @@ export function createRouterObserver(
       observation: facts ? observation : null,
       refreshed_at: facts ? refreshedAt : null,
       last_known: status === "disconnected" && facts !== null,
+      ...(consoleOrigin && status !== "configuration_error"
+        ? { settingsRevision }
+        : {}),
       ...(adminDestination ? { adminDestination } : {}),
     };
   }

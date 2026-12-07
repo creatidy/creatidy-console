@@ -3494,6 +3494,153 @@ it.skipIf(!existsSync(chrome))(
         upstream.listen(0, "127.0.0.1", resolve);
       });
       const routerOrigin = `http://127.0.0.1:${upstream.address().port}`;
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page
+        .getByRole("button", { name: "Set up Router observer" })
+        .press("Enter");
+      await page
+        .getByLabel("Router origin", { exact: true })
+        .fill(routerOrigin);
+      const observerKey = page.getByLabel("Observer key", { exact: true });
+      await observerKey.fill(key);
+      expect(await observerKey.getAttribute("type")).toBe("password");
+      await assertReflow();
+      const [, savedSettings] = await Promise.all([
+        page
+          .getByRole("button", { name: "Save observer settings" })
+          .press("Enter"),
+        page.waitForResponse((response) =>
+          response.url().endsWith("/api/router/settings"),
+        ),
+      ]);
+      expect(savedSettings.status()).toBe(204);
+      await page.getByText(/Observer settings saved in this Console/).waitFor();
+      expect(
+        JSON.parse(readFileSync(join(state, "router.json"), "utf8")),
+      ).toEqual({ origin: routerOrigin, credential: key });
+      expect(calls).toBe(0);
+      await page
+        .getByRole("button", { name: "Refresh Router", exact: true })
+        .press("Enter");
+      await page
+        .getByText("Last Router refresh succeeded.", { exact: false })
+        .waitFor();
+      expect(upstreamRequests).toEqual(["GET /observer/v1/snapshot"]);
+      expect(
+        await page
+          .getByRole("link", { name: /Open Router administration/ })
+          .count(),
+      ).toBe(0);
+      await page
+        .getByRole("button", { name: "Edit observer settings" })
+        .press("Enter");
+      expect(await observerKey.inputValue()).toBe("");
+      expect(await page.content()).not.toContain(key);
+      const setSettingsVisibility = (value) =>
+        page.evaluate((visibility) => {
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            value: visibility,
+          });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, value);
+      const settingsRoute = "**/api/router/settings";
+      const statusRoute = "**/api/router";
+      for (const interruption of ["hidden", "read-failure", "logout"]) {
+        const replacementKey = `synthetic-browser-replacement-${interruption}`;
+        const committedSettings = Promise.withResolvers();
+        const releaseSettings = Promise.withResolvers();
+        await page.route(settingsRoute, async (route) => {
+          try {
+            const response = await route.fetch({ timeout: 5000 });
+            committedSettings.resolve(response.status());
+            await releaseSettings.promise;
+            await route.abort().catch(() => {});
+          } catch (error) {
+            committedSettings.reject(error);
+          }
+        });
+        try {
+          await observerKey.fill(replacementKey);
+          await page
+            .getByRole("button", { name: "Save observer settings" })
+            .press("Enter");
+          expect(await committedSettings.promise).toBe(204);
+          expect(
+            JSON.parse(readFileSync(join(state, "router.json"), "utf8")),
+          ).toEqual({ origin: routerOrigin, credential: replacementKey });
+          if (interruption === "hidden") await setSettingsVisibility("hidden");
+          else if (interruption === "read-failure") {
+            await page.route(statusRoute, (route) => route.abort("failed"));
+            await page.clock.runFor(10000);
+            await page
+              .getByText(/Console could not retrieve Router status/)
+              .waitFor();
+            expect(await page.evaluate(() => document.visibilityState)).toBe(
+              "visible",
+            );
+          } else {
+            await page.getByRole("button", { name: "Log out" }).click();
+            await page.getByRole("heading", { name: "Sign in" }).waitFor();
+            expect(
+              await page
+                .getByRole("status", { name: "Router settings save status" })
+                .count(),
+            ).toBe(0);
+          }
+          await observerKey.waitFor({ state: "detached" });
+          releaseSettings.resolve();
+          if (interruption === "hidden") await setSettingsVisibility("visible");
+          else if (interruption === "read-failure") {
+            await page.unroute(statusRoute);
+            await page
+              .getByRole("button", { name: "Retry Router status" })
+              .press("Enter");
+          } else {
+            const readAfterLogin = Promise.withResolvers();
+            await page.route(statusRoute, async (route) => {
+              try {
+                const response = await route.fetch({ timeout: 5000 });
+                readAfterLogin.resolve(response.status());
+                await route.fulfill({ response });
+              } catch (error) {
+                readAfterLogin.reject(error);
+              }
+            });
+            await page
+              .getByLabel("Owner password", { exact: true })
+              .fill("synthetic-owner-password");
+            await page.getByRole("button", { name: "Sign in" }).click();
+            expect(await readAfterLogin.promise).toBe(200);
+          }
+          await page
+            .getByRole("status", { name: "Router settings save status" })
+            .filter({ hasText: /Console could not confirm the save/ })
+            .waitFor();
+          const editObserver = page.getByRole("button", {
+            name: "Edit observer settings",
+          });
+          expect(await editObserver.isDisabled()).toBe(true);
+          expect(await observerKey.count()).toBe(0);
+          expect(await page.content()).not.toContain(replacementKey);
+          expect(calls).toBe(1); // Reconciliation does not verify with Router.
+          await page
+            .getByRole("button", { name: "Dismiss save warning" })
+            .press("Enter");
+          await editObserver.press("Enter");
+          expect(await observerKey.inputValue()).toBe("");
+        } finally {
+          releaseSettings.resolve();
+          await page.unroute(settingsRoute);
+          await page.unroute(statusRoute);
+        }
+      }
+      await page
+        .getByRole("button", { name: "Close observer settings" })
+        .press("Enter");
+      await page.setViewportSize({ width: 1280, height: 720 });
+      calls = 0;
+      upstreamRequests.length = 0;
       writeFileSync(
         join(state, "router.json"),
         JSON.stringify({
@@ -3548,7 +3695,7 @@ it.skipIf(!existsSync(chrome))(
       const routerObservation = page.getByText("Inspect Router observations");
       const routerStatus = page
         .getByRole("region", { name: "Router observer" })
-        .getByRole("status");
+        .getByRole("status", { name: "Router observation status" });
       await routerStatus
         .filter({
           hasText:
@@ -3927,12 +4074,7 @@ it.skipIf(!existsSync(chrome))(
       );
       await page.evaluate(() => window.releaseRouterPassiveCheck());
       await page.getByText("m".repeat(64), { exact: false }).waitFor();
-      expect(
-        await page
-          .getByRole("region", { name: "Router observer" })
-          .getByRole("status")
-          .textContent(),
-      ).toBe("");
+      expect(await routerStatus.textContent()).toBe("");
       expect
         .soft(
           await refreshControl.evaluate(

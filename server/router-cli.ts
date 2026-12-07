@@ -1,9 +1,11 @@
-import { randomBytes } from "node:crypto";
-import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { openState } from "./state.ts";
-import { ROUTER_ADMIN_PROFILE, validateRouterOrigin } from "./router-config.ts";
+import {
+  clearRouterConfig,
+  validateRouterOrigin,
+  writeRouterConfig,
+} from "./router-config.ts";
 
 const operation = process.argv[2];
 const confirmAdmin = process.argv[4] === "--confirm-local-admin";
@@ -20,23 +22,7 @@ if (!(
 const directory =
   process.env.CONSOLE_STATE_DIR ??
   join(homedir(), ".local", "share", "creatidy-console");
-const state = openState(directory);
-try {
-  if (!state.db.prepare("SELECT id FROM owner WHERE id = 1").get())
-    throw new Error("Set up the Console owner first");
-} finally {
-  state.db.close();
-}
-const path = join(directory, "router.json");
-if (operation === "clear") {
-  try {
-    unlinkSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  console.log("Router connection removed.");
-} else {
-  const origin = validateRouterOrigin(process.argv[3]!);
+async function readCredential() {
   if (process.stdin.isTTY)
     throw new Error(
       "Provide the observer credential through standard input, not the terminal or command line",
@@ -49,35 +35,30 @@ if (operation === "clear") {
     if (length > 4098) throw new Error("Invalid observer credential");
     chunks.push(part);
   }
-  const credential = Buffer.concat(chunks)
+  return Buffer.concat(chunks)
     .toString("utf8")
     .replace(/\r?\n$/, "");
-  if (!/^[\x21-\x7e]{16,4096}$/.test(credential))
-    throw new Error("Invalid observer credential");
-  const temporary = join(
-    directory,
-    `.router-${randomBytes(16).toString("hex")}.tmp`,
-  );
-  try {
-    writeFileSync(
-      temporary,
-      JSON.stringify({
-        origin,
-        credential,
-        ...(confirmAdmin ? { adminProfile: ROUTER_ADMIN_PROFILE } : {}),
-      }),
-      {
-        flag: "wx",
-        mode: 0o600,
-      },
-    );
-    renameSync(temporary, path);
-  } finally {
-    try {
-      unlinkSync(temporary);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  console.log("Router connection configured. Refresh it from Console.");
 }
+const origin =
+  operation === "set" ? validateRouterOrigin(process.argv[3]!) : null;
+const credential = origin === null ? null : await readCredential();
+const { db } = openState(directory);
+try {
+  // Serialize against a browser save in the same instance state.
+  db.exec("BEGIN IMMEDIATE");
+  if (!db.prepare("SELECT id FROM owner WHERE id = 1").get())
+    throw new Error("Set up the Console owner first");
+  if (origin !== null && credential !== null) {
+    writeRouterConfig(directory, origin, credential, confirmAdmin);
+  } else {
+    clearRouterConfig(directory);
+  }
+  db.exec("COMMIT");
+} finally {
+  db.close();
+}
+console.log(
+  origin === null
+    ? "Router connection removed."
+    : "Router connection configured. Refresh it from Console.",
+);
