@@ -88,10 +88,12 @@ decision contract; equivalent review execution choices are autonomous.
    path above; a valid `COMMENT` describing an evidence or infrastructure gap is
    not itself an implementation finding.
 
-5. After assessment, handle `REQUEST_CHANGES` or an evidenced defect from
-   `COMMENT`: first check findings against accepted scope and authority. Genuine
-   incompatible acceptance, architecture or material scope decisions yield
-   OWNER_DECISION_NEEDED with concrete alternatives. Otherwise reproduce each
+5. After assessment, check findings against accepted scope and authority.
+   Genuine incompatible acceptance, architecture or material scope decisions
+   yield OWNER_DECISION_NEEDED with concrete alternatives. If an assessed
+   `REQUEST_CHANGES` leaves no actionable finding or owner decision, preserve
+   the original verdict and advice and go to step 8 without a patch. Otherwise,
+   for `REQUEST_CHANGES` or an evidenced defect from `COMMENT`, reproduce each
    actionable finding. Before patching check the remaining delivery budget; at
    the effective ceiling return STOP_REVISE without patches that cannot receive
    a fresh review. Remediate all in scope and add regression tests. Classify
@@ -112,15 +114,17 @@ decision contract; equivalent review execution choices are autonomous.
    semantic/architectural defects in producer/consumer contracts. Never reset
    the issue delivery's review count or patch indefinitely. The ceiling is not a
    target: stop as soon as an owner decision is clearly required.
-8. For remaining `COMMENT` concerns after assessment, or a failed review
-   dispatch on the technical path: distinguish review finding, review
-   infrastructure failure and reviewer disagreement/uncertainty. Infrastructure
-   failure is not an implementation defect. Diagnose, change
-   environment/strategy and automatically use another available authorized
-   independent reviewer/tool path under step 4 and the shared contract. Keep
-   failed/COMMENT ordinals; the next materially different whole-PR attempt uses
-   the next ordinal. Resolve judgment from evidence within budget; uncertainty
-   alone is not an owner decision.
+8. For unresolved assessed non-approvals or a failed review dispatch on the
+   technical path: distinguish review finding, review infrastructure failure and
+   reviewer disagreement/uncertainty. Infrastructure failure is not an
+   implementation defect. Diagnose, change environment/strategy and
+   automatically use another available authorized independent reviewer/tool path
+   under step 4 and the shared contract. Keep failed/COMMENT ordinals; a fresh
+   counted review requires changed evidence or execution conditions and an
+   available slot. Do not patch merely to trigger another review. Resolve
+   judgment from evidence within budget; uncertainty alone is not an owner
+   decision. If approval cannot be established and no authorized path remains,
+   report `BLOCKED`, never readiness.
 
 Return one final report: issue/PR URLs, every reviewed HEAD/base/verdict, review
 ordinals, remediation commits, final exact HEAD, validation/limitations and

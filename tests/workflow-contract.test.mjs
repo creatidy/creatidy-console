@@ -866,6 +866,19 @@ describe("non-approval assessment contract", () => {
       expect(gate).toContain(requirement);
   });
 
+  test("a non-actionable request for changes preserves the verdict without inventing a patch", () => {
+    expect(procedure).toContain(
+      "`REQUEST_CHANGES` leaves no actionable finding or owner decision, preserve the original verdict and advice and go to step 8 without a patch",
+    );
+    expect(procedure).toContain(
+      "a fresh counted review requires changed evidence or execution conditions and an available slot",
+    );
+    expect(procedure).toContain(
+      "Do not patch merely to trigger another review",
+    );
+    expect(procedure).toContain("report `BLOCKED`, never readiness");
+  });
+
   test.each([
     [
       "IN_SCOPE_FIX",
