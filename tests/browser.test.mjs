@@ -3546,7 +3546,7 @@ it.skipIf(!existsSync(chrome))(
         }, value);
       const settingsRoute = "**/api/router/settings";
       const statusRoute = "**/api/router";
-      for (const interruption of ["hidden", "read-failure"]) {
+      for (const interruption of ["hidden", "read-failure", "logout"]) {
         const replacementKey = `synthetic-browser-replacement-${interruption}`;
         const committedSettings = Promise.withResolvers();
         const releaseSettings = Promise.withResolvers();
@@ -3570,7 +3570,7 @@ it.skipIf(!existsSync(chrome))(
             JSON.parse(readFileSync(join(state, "router.json"), "utf8")),
           ).toEqual({ origin: routerOrigin, credential: replacementKey });
           if (interruption === "hidden") await setSettingsVisibility("hidden");
-          else {
+          else if (interruption === "read-failure") {
             await page.route(statusRoute, (route) => route.abort("failed"));
             await page.clock.runFor(10000);
             await page
@@ -3579,15 +3579,39 @@ it.skipIf(!existsSync(chrome))(
             expect(await page.evaluate(() => document.visibilityState)).toBe(
               "visible",
             );
+          } else {
+            await page.getByRole("button", { name: "Log out" }).click();
+            await page.getByRole("heading", { name: "Sign in" }).waitFor();
+            expect(
+              await page
+                .getByRole("status", { name: "Router settings save status" })
+                .count(),
+            ).toBe(0);
           }
           await observerKey.waitFor({ state: "detached" });
           releaseSettings.resolve();
           if (interruption === "hidden") await setSettingsVisibility("visible");
-          else {
+          else if (interruption === "read-failure") {
             await page.unroute(statusRoute);
             await page
               .getByRole("button", { name: "Retry Router status" })
               .press("Enter");
+          } else {
+            const readAfterLogin = Promise.withResolvers();
+            await page.route(statusRoute, async (route) => {
+              try {
+                const response = await route.fetch({ timeout: 5000 });
+                readAfterLogin.resolve(response.status());
+                await route.fulfill({ response });
+              } catch (error) {
+                readAfterLogin.reject(error);
+              }
+            });
+            await page
+              .getByLabel("Owner password", { exact: true })
+              .fill("synthetic-owner-password");
+            await page.getByRole("button", { name: "Sign in" }).click();
+            expect(await readAfterLogin.promise).toBe(200);
           }
           await page
             .getByRole("status", { name: "Router settings save status" })

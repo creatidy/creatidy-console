@@ -6,6 +6,7 @@ import {
   type FormEvent,
 } from "react";
 import RouterPanel from "./RouterPanel";
+import type { ObserverSaveState } from "./RouterSettings";
 import KernelOwnerPanel from "./KernelOwnerPanel";
 import KernelSnapshotPanel from "./KernelSnapshotPanel";
 import MiSnapshotPanel from "./MiSnapshotPanel";
@@ -27,6 +28,9 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState("");
   const [pending, setPending] = useState(false);
   const [checking, setChecking] = useState(true);
+  // Keep the non-secret save outcome if the authenticated views are torn down.
+  const [observerSaveState, setObserverSaveState] =
+    useState<ObserverSaveState>(null);
   const [projectSaveRevision, setProjectSaveRevision] = useState<string | null>(
     null,
   );
@@ -108,6 +112,9 @@ export default function App() {
     )
       focusedBeforeHide.current = document.activeElement;
     invalidatedGeneration.current = ++generation.current;
+    setObserverSaveState((previous) =>
+      previous === "pending" || previous === "uncertain" ? "uncertain" : null,
+    );
     setSession({ configured: true, authenticated: false });
     setChecking(false);
     setError("");
@@ -307,6 +314,8 @@ export default function App() {
             unavailable. Console has no supported attach or workspace access.
           </p>
           <RouterPanel
+            saveState={observerSaveState}
+            setSaveState={setObserverSaveState}
             expired={() => {
               invalidate(true);
             }}

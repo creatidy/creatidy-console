@@ -1,4 +1,11 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import type { RouterView } from "../server/router.ts";
 import { useNavigationFocus } from "./useNavigationFocus.ts";
 import RouterSettings, { type ObserverSaveState } from "./RouterSettings.tsx";
@@ -50,7 +57,15 @@ function staleCount(view: RouterView | null) {
   );
 }
 
-export default function RouterPanel({ expired }: { expired: () => void }) {
+export default function RouterPanel({
+  expired,
+  saveState,
+  setSaveState,
+}: {
+  expired: () => void;
+  saveState: ObserverSaveState;
+  setSaveState: Dispatch<SetStateAction<ObserverSaveState>>;
+}) {
   const [view, setView] = useState<
     (RouterView & { refreshUnconfirmed: boolean }) | null
   >(null);
@@ -59,7 +74,6 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
   const [refreshBusy, setRefreshBusy] = useState(false);
   const [factsOpen, setFactsOpen] = useState(false);
   const [announcement, setAnnouncement] = useState("");
-  const [saveState, setSaveState] = useState<ObserverSaveState>(null);
   const busyAnnouncementPending = useRef(false);
   const lastAnnouncement = useRef("");
   const active = useRef<AbortController | null>(null);

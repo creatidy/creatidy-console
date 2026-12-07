@@ -72,6 +72,7 @@ export default function RouterSettings({
       });
       if (controller.signal.aborted) return;
       if (response.status === 401) {
+        reportSave(null); // The write was rejected before replacement.
         expired();
         return;
       }
