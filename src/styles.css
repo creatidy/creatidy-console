@@ -144,6 +144,28 @@ button[aria-disabled="true"] {
   padding-block: 0.4rem;
 }
 
+.router-overview {
+  margin-block: 1rem;
+  padding: 1rem;
+  border: 1px solid #aabfce;
+  background: #fff;
+}
+
+.router-resources {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.router-resources li {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.75rem;
+  border-inline-start: 0.25rem solid #225c86;
+  background: #edf3f8;
+}
+
 .snapshot-attention {
   border-inline-start: 0.25rem solid #225c86;
   padding-inline-start: 0.75rem;

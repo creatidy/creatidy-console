@@ -3565,7 +3565,69 @@ it.skipIf(!existsSync(chrome))(
         .waitFor();
       expect(
         await page.getByText("m".repeat(64), { exact: false }).isVisible(),
-      ).toBe(false);
+      ).toBe(true);
+      await page.getByText("Resources (1)").waitFor();
+      await page.getByText(/Last successful Console refresh:/).waitFor();
+      await page
+        .getByText(/Observed state is not a live admission guarantee/)
+        .waitFor();
+      const observedView = await page.evaluate(() =>
+        fetch("/api/router").then((response) => response.json()),
+      );
+      const dashboard = await page.context().newPage();
+      try {
+        let dashboardView = observedView;
+        await dashboard.route("**/api/router", (route) =>
+          route.fulfill({ json: dashboardView }),
+        );
+        for (const width of [1280, 390]) {
+          await dashboard.setViewportSize({ width, height: 844 });
+          for (const scenario of ["normal", "empty", "stale", "error"]) {
+            dashboardView =
+              scenario === "empty"
+                ? {
+                    ...observedView,
+                    facts: {
+                      ...observedView.facts,
+                      resource_count: 0,
+                      resources: [],
+                    },
+                  }
+                : scenario === "stale"
+                  ? {
+                      ...observedView,
+                      status: "disconnected",
+                      last_known: true,
+                    }
+                  : scenario === "error"
+                    ? { ...observedView, status: "denied", facts: null }
+                    : observedView;
+            await dashboard.goto(origin);
+            const panel = dashboard.getByRole("region", {
+              name: "Router observer",
+            });
+            if (scenario === "empty")
+              await panel
+                .locator(".router-overview")
+                .getByText("No resources in this observation.")
+                .waitFor();
+            else if (scenario === "error")
+              await panel.getByText(/Observer access was denied/).waitFor();
+            else {
+              await panel.getByText("m".repeat(64), { exact: false }).waitFor();
+              if (scenario === "stale")
+                await panel.getByText(/Last-known data follows/).waitFor();
+            }
+            expect(
+              await dashboard.evaluate(
+                () => document.documentElement.scrollWidth <= window.innerWidth,
+              ),
+            ).toBe(true);
+          }
+        }
+      } finally {
+        await dashboard.close();
+      }
       await routerObservation.press("Enter");
       await page.getByText("m".repeat(64), { exact: false }).waitFor();
       expect

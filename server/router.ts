@@ -314,6 +314,7 @@ export function createRouterObserver(
   let configurationGeneration = 0;
   let position: unknown;
   let observation: string | null = null;
+  let refreshedAt: string | null = null;
   let facts: Projection | null = null;
   let status: RouterStatus = "unconfigured";
   let gap: string | null = null;
@@ -332,6 +333,7 @@ export function createRouterObserver(
       status = "configuration_error";
       facts = null;
       observation = null;
+      refreshedAt = null;
       position = undefined;
       gap = null;
       origin = null;
@@ -346,6 +348,7 @@ export function createRouterObserver(
       fingerprint = next;
       facts = null;
       observation = null;
+      refreshedAt = null;
       position = undefined;
       gap = null;
       status = config ? "configured" : "unconfigured";
@@ -373,6 +376,7 @@ export function createRouterObserver(
       facts,
       gap,
       observation: facts ? observation : null,
+      refreshed_at: facts ? refreshedAt : null,
       last_known: status === "disconnected" && facts !== null,
       ...(adminDestination ? { adminDestination } : {}),
     };
@@ -547,6 +551,7 @@ export function createRouterObserver(
         return view();
       facts = nextFacts;
       observation = randomUUID();
+      refreshedAt = new Date().toISOString();
       position = nextPosition;
       gap = nextGap;
       status = "connected";
