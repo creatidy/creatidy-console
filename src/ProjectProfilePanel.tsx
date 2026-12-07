@@ -329,7 +329,10 @@ const executionNotices = {
 function ProjectExecutionCheck({ expired }: { expired: () => void }) {
   const active = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<ProjectExecution | null>(null);
+  const [result, setResult] = useState<{
+    evidence: Extract<ProjectExecution, { status: "checked" }>;
+    checkedAt: string;
+  } | null>(null);
   const [notice, setNotice] = useState("");
   useEffect(() => () => active.current?.abort(), []);
 
@@ -354,7 +357,8 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
       if (!response.ok) throw new Error();
       const evidence = (await response.json()) as ProjectExecution;
       if (!visible()) return;
-      setResult(evidence);
+      if (evidence.status === "checked")
+        setResult({ evidence, checkedAt: new Date().toISOString() });
       setNotice(
         evidence.status !== "checked"
           ? executionNotices[evidence.status]
@@ -366,7 +370,7 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
       if (visible()) setNotice(executionNotices.unavailable);
     } finally {
       active.current = null;
-      if (visible()) setBusy(false);
+      if (!request.signal.aborted) setBusy(false);
     }
   }
 
@@ -386,15 +390,24 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
       <p role="status" aria-label="Kilo execution check">
         {notice}
       </p>
-      {result?.status === "checked" && (
-        <>
+      {result && (
+        <div aria-label="Historical Kilo execution snapshot" role="group">
           <p>
-            Selected for launch: <strong>{result.selected.model}</strong> (
-            {result.selected.repository}).
+            Historical snapshot checked at{" "}
+            <time dateTime={result.checkedAt}>
+              {result.checkedAt.slice(0, 19).replace("T", " ")} UTC
+            </time>
+            . Later launches or connection changes are not reflected until you
+            check again.
           </p>
-          {result.requests.length > 0 && (
-            <ol aria-label="Recent Router requests in this Kilo launch">
-              {result.requests.map((request, index) => (
+          <p>
+            Selected for launch:{" "}
+            <strong>{result.evidence.selected.model}</strong> (
+            {result.evidence.selected.repository}).
+          </p>
+          {result.evidence.requests.length > 0 && (
+            <ol aria-label="Router requests captured by this check">
+              {result.evidence.requests.map((request, index) => (
                 <li key={index}>
                   {request.status === "confirmed" ? (
                     <>
@@ -410,7 +423,7 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
               ))}
             </ol>
           )}
-        </>
+        </div>
       )}
     </section>
   );

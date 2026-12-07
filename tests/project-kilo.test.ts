@@ -328,6 +328,13 @@ it("refuses credential directories under the real checkout and does not revive k
       encoding: "utf8",
       timeout: 5000,
     });
+  const configure = (state: string) =>
+    spawnSync(process.execPath, [launcher, "configure", workspace], {
+      env: { ...env, CONSOLE_STATE_DIR: state },
+      encoding: "utf8",
+      input: "synthetic-inference-client\nsynthetic-execution-observer\n",
+      timeout: 5000,
+    });
   for (const directory of [inside, sibling]) {
     const { db } = openState(directory);
     db.prepare(
@@ -344,14 +351,18 @@ it("refuses credential directories under the real checkout and does not revive k
     );
     db.close();
     writeRouterConfig(directory, origin, "synthetic-inventory-observer");
-    const result = spawnSync(process.execPath, [launcher, "configure"], {
-      env: { ...env, CONSOLE_STATE_DIR: directory },
-      encoding: "utf8",
-      input: "synthetic-inference-client\nsynthetic-execution-observer\n",
-      timeout: 5000,
-    });
-    expect(result.status).toBe(0);
   }
+  const before = readdirSync(inside).sort();
+  for (const state of [inside, join(link, "private")]) {
+    const result = configure(state);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "Console state must be outside the project checkout",
+    );
+    expect(existsSync(credentialsPath(inside))).toBe(false);
+    expect(readdirSync(inside).sort()).toEqual(before);
+  }
+  expect(configure(sibling).status).toBe(0);
   for (const [state, temp] of [
     [inside, root],
     [join(link, "private"), root],
@@ -372,13 +383,7 @@ it("refuses credential directories under the real checkout and does not revive k
     "Configure dedicated project keys for the current Router first",
   );
   expect(existsSync(touched)).toBe(false);
-  const configured = spawnSync(process.execPath, [launcher, "configure"], {
-    env: { ...env, CONSOLE_STATE_DIR: sibling },
-    encoding: "utf8",
-    input: "synthetic-inference-client\nsynthetic-execution-observer\n",
-    timeout: 5000,
-  });
-  expect(configured.status).toBe(0);
+  expect(configure(sibling).status).toBe(0);
   expect(launch(sibling, root).stderr).toContain("Install Kilo CLI 7.8.40");
   expect(existsSync(touched)).toBe(true);
 });

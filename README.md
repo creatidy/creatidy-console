@@ -112,7 +112,7 @@ file or secret manager on standard input, in order (inference first, execution
 observer second; one per line):
 
 ```bash
-npm run kilo:project -- configure < /private/path/to/two-key-input
+npm run kilo:project -- configure /path/to/checkout < /private/path/to/two-key-input
 ```
 
 Use the same `CONSOLE_STATE_DIR` as the Console process when it is customized.
@@ -128,9 +128,10 @@ npm run kilo:project -- launch /path/to/checkout
 
 In **Development project**, select **Check latest launch** to see the selected
 model and Router-confirmed target for each captured request, including tool
-continuations. No request or decision ID is entered. Only the newest launch is
-shown. The launch uses Kilo's normal terminal interface with an isolated profile
-and local provider plugin, no other provider and no project MCP; it is not an OS
+continuations. No request or decision ID is entered. Each check produces a dated
+snapshot of the newest launch at check time; later changes require a new check.
+The launch uses Kilo's normal terminal interface with an isolated profile and
+local provider plugin, no other provider and no project MCP; it is not an OS
 sandbox. This profile permits prompted read/search tools, not shell or editor
 tools. Managed Kilo config and legacy workspace MCP configuration are refused.
 Use `npm run kilo:project -- clear` to remove the locally stored pair. A cleared

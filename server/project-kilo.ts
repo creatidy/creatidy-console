@@ -115,18 +115,29 @@ async function main() {
   if (
     process.platform !== "linux" ||
     !(
-      (args.length === 1 &&
-        (operation === "configure" || operation === "clear")) ||
-      (args.length === 2 && operation === "launch")
+      (args.length === 1 && operation === "clear") ||
+      (args.length === 2 &&
+        (operation === "configure" || operation === "launch"))
     )
   )
     throw new LaunchRefused(
-      "Use npm run kilo:project -- configure|clear, or npm run kilo:project -- launch /path/to/checkout, on Linux or WSL2.",
+      "Use npm run kilo:project -- configure /path/to/checkout, launch /path/to/checkout, or clear, on Linux or WSL2.",
     );
-  const directory = resolve(
+  const statePath = resolve(
     process.env.CONSOLE_STATE_DIR ??
       join(homedir(), ".local", "share", "creatidy-console"),
   );
+  const workspace =
+    operation === "clear" ? null : realpathSync(resolve(args[1]!));
+  if (lstatSync(statePath).isSymbolicLink())
+    throw new LaunchRefused(
+      "The Console state directory must not be a symlink.",
+    );
+  const directory = realpathSync(statePath);
+  if (workspace && insideCheckout(workspace, directory))
+    throw new LaunchRefused(
+      "Console state must be outside the project checkout.",
+    );
   const { db } = openState(directory, Date.now, true);
   let temporary: string | undefined;
   try {
@@ -139,9 +150,27 @@ async function main() {
       );
       return;
     }
+    const profile = readProjectProfile(db);
+    if (!profile)
+      throw new LaunchRefused(
+        "Save a development project in Console before configuring or launching Kilo.",
+      );
+    if (!workspace || !checkoutMatches(workspace, profile.repository))
+      throw new LaunchRefused(
+        "Use the root of a local checkout whose origin matches the saved Forgejo repository.",
+      );
+
     if (operation === "configure") {
       const keys = await readCredentialPair();
       db.exec("BEGIN IMMEDIATE");
+      if (
+        readProjectProfile(db)?.revision !== profile.revision ||
+        !checkoutMatches(workspace, profile.repository) ||
+        insideCheckout(workspace, directory)
+      )
+        throw new LaunchRefused(
+          "Project configuration changed. Run the launcher again.",
+        );
       const router = readRouterConfig(directory);
       if (!router)
         throw new LaunchRefused(
@@ -162,11 +191,6 @@ async function main() {
       return;
     }
 
-    const profile = readProjectProfile(db);
-    if (!profile)
-      throw new LaunchRefused(
-        "Save a development project in Console before launching Kilo.",
-      );
     const keys = readProjectCredentials(directory);
     if (!keys)
       throw new LaunchRefused(
@@ -179,11 +203,6 @@ async function main() {
       throw new LaunchRefused(
         "Select an exact logical Router model in Console.",
       );
-    const workspace = realpathSync(resolve(args[1]!));
-    if (!checkoutMatches(workspace, profile.repository))
-      throw new LaunchRefused(
-        "Use the root of a local checkout whose origin matches the saved Forgejo repository.",
-      );
     if (
       exists("/etc/kilo") ||
       [".kilo", ".kilocode"].some((name) =>
@@ -195,10 +214,7 @@ async function main() {
       );
 
     temporary = mkdtempSync(join(tmpdir(), "console-kilo-"));
-    if (
-      insideCheckout(workspace, directory) ||
-      insideCheckout(workspace, temporary)
-    )
+    if (insideCheckout(workspace, temporary))
       throw new LaunchRefused(
         "Console state and the temporary Kilo home must be outside the project checkout.",
       );

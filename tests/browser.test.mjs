@@ -379,6 +379,43 @@ it.skipIf(!existsSync(chrome))(
       await page.getByText(/Selected for launch: selected-logical/).waitFor();
       await page.getByText(/Executed Router target: actual-backend/).waitFor();
       await page.getByText(/Router did not confirm this request/).waitFor();
+      const historical = page.getByRole("group", {
+        name: "Historical Kilo execution snapshot",
+      });
+      await historical
+        .getByText(/Later launches or connection changes are not reflected/)
+        .waitFor();
+      const firstCheck = await historical
+        .locator("time")
+        .getAttribute("datetime");
+      expect(firstCheck).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+      // The next check sees a superseding CLI launch of the same saved profile.
+      await page.route(
+        "**/api/project-execution",
+        async (route) => {
+          await route.fulfill({
+            json: {
+              status: "checked",
+              selected: {
+                repository: "example/synthetic-project",
+                model: "selected-logical",
+              },
+              requests: [],
+            },
+          });
+        },
+        { times: 1 },
+      );
+      expect(await historical.locator("time").getAttribute("datetime")).toBe(
+        firstCheck,
+      );
+      await checkLaunch.press("Enter");
+      await launchStatus
+        .getByText("No completed Kilo request captured yet.")
+        .waitFor();
+      expect(await historical.getByText(/Executed Router target/).count()).toBe(
+        0,
+      );
       async function interruptProfileSave(nextModel, interrupt) {
         const receiptReady = Promise.withResolvers();
         const releaseReceipt = Promise.withResolvers();
