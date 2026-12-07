@@ -855,9 +855,9 @@ describe("non-approval assessment contract", () => {
       "read the actual local branch and HEAD and require a clean checkout on the selected PR branch at the frozen HEAD",
       "same open, unmerged Console PR with the same head/base refs and frozen SHAs",
       "On mismatch do not use the assessment",
-      "ordinal, SHAs and verdict, field types, dispositions and unique references to the original review",
+      "ordinal, SHAs and verdict, field types, actions and unique targets in the original review",
       "Require coverage of every finding and every material COMMENT concern",
-      "Accept empty assessments only when there are no concerns to assess",
+      "Accept empty advice only when there are no concerns to assess",
       "Technically prevented or incomplete coverage is not usable",
       "beside the unchanged original review and its ordinal",
       "apply bounded recovery on the same frozen review and report `BLOCKED`",
@@ -868,22 +868,25 @@ describe("non-approval assessment contract", () => {
 
   test("one COMMENT limitation can contain concerns with different dispositions", () => {
     expect(architect).toContain(
-      "assign each material concern in a limitation string a separate `limitations[n].concerns[m]` reference",
+      "separate `limitations[n].concerns[m]` targets for concerns in the same string, numbered in order",
     );
     expect(architect).toContain(
-      "`limitations[1].concerns[0]` with `IN_SCOPE_FIX` and `limitations[1].concerns[1]` with `NEEDS_EVIDENCE`",
+      "`limitations[1].concerns[0]` can use `LOCAL_FIX` while `limitations[1].concerns[1]` uses `VERIFY_FIRST`",
     );
     expect(gate).toContain(
       "Match each `limitations[n].concerns[m]` to its concern in the unchanged original COMMENT limitation",
     );
     expect(gate).toContain(
-      "Multiple concerns in one string require separate references and independently validated dispositions",
+      "Multiple concerns in one string require separate references and independently validated actions",
     );
   });
 
-  test("a non-actionable request for changes preserves the verdict without inventing a patch", () => {
+  test("either non-actionable verdict preserves the review and skips all mutations", () => {
     expect(procedure).toContain(
-      "`REQUEST_CHANGES` leaves no actionable finding or owner decision, preserve the original verdict and advice and go to step 8 without a patch",
+      "either assessed verdict (`REQUEST_CHANGES` or `COMMENT`) leaves no actionable finding or owner decision, preserve the original verdict and advice and go directly to step 8 without editing, committing or pushing",
+    );
+    expect(text(".kilo/command/loop.md")).toContain(
+      "without an actionable finding or owner decision use its bounded evidence recovery, not a patch or push",
     );
     expect(procedure).toContain(
       "a fresh counted review requires changed evidence or execution conditions and an available slot",
@@ -896,23 +899,23 @@ describe("non-approval assessment contract", () => {
 
   test.each([
     [
-      "IN_SCOPE_FIX",
-      "Recommend a fix only within accepted scope and existing authority",
+      "LOCAL_FIX",
+      "within existing scope and authority",
       "follows step 5's remediation and review-budget gates",
     ],
     [
-      "NO_MATERIAL_FINDING",
-      "verify whether acceptance covers it",
+      "NO_ACTION",
+      "the accepted remit does not warrant a change",
       "Out-of-mandate or immaterial concerns do not justify patches",
     ],
     [
-      "NEEDS_EVIDENCE",
-      "identify the gap and a concrete next check within existing authority",
-      "`NEEDS_EVIDENCE` must name verified evidence, an unresolved gap and a concrete next check",
+      "VERIFY_FIRST",
+      "which gap could change the response and the specific next authorized check",
+      "`VERIFY_FIRST` must name verified evidence, an unresolved gap and a concrete next check",
     ],
     [
-      "OWNER_DECISION_NEEDED",
-      "state the exact choice, materially distinct options and consequences",
+      "OWNER_CHOICE",
+      "State the decision, distinct options, consequences and why existing authority does not cover it",
       "a genuine Class B owner decision follows the shared escalation contract",
     ],
   ])(
@@ -929,10 +932,10 @@ describe("non-approval assessment contract", () => {
 
   test("the architect checks shared causes using deny-by-default read access", () => {
     expect(architect).toContain(
-      "Distinguish a local defect from symptoms of a shared cause",
+      "Check whether several observations point to the same defect",
     );
     expect(architect).toContain(
-      "Name the owning boundary and the smallest coherent correction there",
+      "Name the responsible Console or producer boundary and the least extensive correction that actually addresses the shared cause",
     );
     const header = readFileSync(
       resolve(root, ".kilo/agents/review-architect.md"),
@@ -940,7 +943,7 @@ describe("non-approval assessment contract", () => {
     ).split("---")[1];
     expect(header).toContain("mode: subagent");
     expect(header).toContain(
-      'permission:\n  "*": deny\n  read:\n    "*": allow\n    "*.env*": deny\n    "*.task_progress.md": deny',
+      'permission:\n  "*": deny\n  external_directory: deny\n  read:\n    "*": allow\n    "*.env*": deny\n    "*.task_progress.md": deny',
     );
     expect(
       header.match(/^\s*[^\n]+: allow$/gmu)?.map((line) => line.trim()),
@@ -948,10 +951,9 @@ describe("non-approval assessment contract", () => {
       '"*": allow',
       "glob: allow",
       "grep: allow",
-      '"forgejo-mcp_get_issue_by_index": allow',
-      '"forgejo-mcp_list_issue_comments": allow',
-      '"forgejo-mcp_get_pull_request_by_index": allow',
-      '"forgejo-mcp_get_commit_statuses": allow',
+      "forgejo-mcp_get_issue_by_index: allow",
+      "forgejo-mcp_list_issue_comments: allow",
+      "forgejo-mcp_get_pull_request_by_index: allow",
     ]);
   });
 });

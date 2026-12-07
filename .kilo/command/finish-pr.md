@@ -90,10 +90,10 @@ decision contract; equivalent review execution choices are autonomous.
 
 5. After assessment, check findings against accepted scope and authority.
    Genuine incompatible acceptance, architecture or material scope decisions
-   yield OWNER_DECISION_NEEDED with concrete alternatives. If an assessed
-   `REQUEST_CHANGES` leaves no actionable finding or owner decision, preserve
-   the original verdict and advice and go to step 8 without a patch. Otherwise,
-   for `REQUEST_CHANGES` or an evidenced defect from `COMMENT`, reproduce each
+   yield OWNER_DECISION_NEEDED with concrete alternatives. If either assessed
+   verdict (`REQUEST_CHANGES` or `COMMENT`) leaves no actionable finding or
+   owner decision, preserve the original verdict and advice and go directly to
+   step 8 without editing, committing or pushing. Otherwise reproduce each
    actionable finding. Before patching check the remaining delivery budget; at
    the effective ceiling return STOP_REVISE without patches that cannot receive
    a fresh review. Remediate all in scope and add regression tests. Classify
@@ -159,21 +159,21 @@ On reentry verify that the adopted issue scope and criteria still match the
 assessment inputs against canonical evidence.
 
 Validate the structured advice against the agent contract, including echoed
-ordinal, SHAs and verdict, field types, dispositions and unique references to
-the original review. Require coverage of every finding and every material
-COMMENT concern, including those judged immaterial or outside the mandate. Match
-each `limitations[n].concerns[m]` to its concern in the unchanged original
-COMMENT limitation. Multiple concerns in one string require separate references
-and independently validated dispositions; the limitation index alone does not
-establish coverage. `NEEDS_EVIDENCE` must name verified evidence, an unresolved
-gap and a concrete next check. Accept empty assessments only when there are no
-concerns to assess. Technically prevented or incomplete coverage is not usable,
-even if the JSON is valid. In the existing excluded ledger record advice and
-technical attempts beside the unchanged original review and its ordinal.
-Missing, invalid or incomplete advice is a Class A failure: apply bounded
-recovery on the same frozen review and report `BLOCKED` if authorized paths are
-exhausted. The assessment does not consume a whole-PR review ordinal; never
-bypass the gate with parent self-assessment or a new whole-PR review.
+ordinal, SHAs and verdict, field types, actions and unique targets in the
+original review. Require coverage of every finding and every material COMMENT
+concern, including those judged immaterial or outside the mandate. Match each
+`limitations[n].concerns[m]` to its concern in the unchanged original COMMENT
+limitation. Multiple concerns in one string require separate references and
+independently validated actions; the limitation index alone does not establish
+coverage. `VERIFY_FIRST` must name verified evidence, an unresolved gap and a
+concrete next check. Accept empty advice only when there are no concerns to
+assess. Technically prevented or incomplete coverage is not usable, even if the
+JSON is valid. In the existing excluded ledger record advice and technical
+attempts beside the unchanged original review and its ordinal. Missing, invalid
+or incomplete advice is a Class A failure: apply bounded recovery on the same
+frozen review and report `BLOCKED` if authorized paths are exhausted. The
+assessment does not consume a whole-PR review ordinal; never bypass the gate
+with parent self-assessment or a new whole-PR review.
 
 Verify cited evidence before relying on advice. Out-of-mandate or immaterial
 concerns do not justify patches. Obtain available evidence within existing
