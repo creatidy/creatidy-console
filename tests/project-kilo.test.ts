@@ -1,8 +1,18 @@
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import { completionExtractor } from "../server/project-kilo-plugin.ts";
 import { replacePrivateJson } from "../server/project-kilo-files.ts";
@@ -11,7 +21,12 @@ import {
   inspectProjectExecution,
   runDirectory,
 } from "../server/project-execution.ts";
-import { writeRouterConfig } from "../server/router-config.ts";
+import {
+  clearRouterConfig,
+  readRouterConfig,
+  writeRouterConfig,
+} from "../server/router-config.ts";
+import { openState } from "../server/state.ts";
 
 const id = (character: string) => `chatcmpl-${character.repeat(32)}`;
 const directories: string[] = [];
@@ -109,12 +124,23 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
       status: "no_credentials",
     });
     writeRouterConfig(root, origin, "synthetic-inventory-observer");
-    replacePrivateJson(credentialsPath(root), {
+    const pair = {
       revision: grant,
       inference,
       observer,
       origin,
+    };
+    replacePrivateJson(credentialsPath(root), pair);
+    expect(await inspectProjectExecution(root, db)).toEqual({
+      status: "no_credentials",
     });
+    const savePair = (revision: string) =>
+      replacePrivateJson(credentialsPath(root), {
+        ...pair,
+        revision,
+        connection: readRouterConfig(root)?.fileRevision,
+      });
+    savePair(grant);
     expect(await inspectProjectExecution(root, db)).toEqual({
       status: "no_launch",
     });
@@ -160,13 +186,143 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
       status: "no_launch",
     });
     set("project_profile_v1", profile);
+    onRequest = undefined;
+    const beforeReplacement = seen.length;
+    clearRouterConfig(root);
+    expect(await inspectProjectExecution(root, db)).toEqual({
+      status: "no_credentials",
+    });
+    writeRouterConfig(root, origin, "synthetic-inventory-observer");
+    expect(await inspectProjectExecution(root, db)).toEqual({
+      status: "no_credentials",
+    });
+    expect(seen).toHaveLength(beforeReplacement);
+    savePair("e".repeat(32));
+    expect(await inspectProjectExecution(root, db)).toEqual({
+      status: "no_launch",
+    });
+    set("project_launch_v1", {
+      id: launch,
+      profile: revision,
+      credentials: "e".repeat(32),
+    });
+    expect(await inspectProjectExecution(root, db)).toMatchObject({
+      status: "checked",
+      requests: [
+        { status: "confirmed" },
+        ...Array.from({ length: 4 }, () => expect.anything()),
+      ],
+    });
     rmSync(receipt);
     symlinkSync(credentialsPath(root), receipt);
     const count = seen.length;
     await expect(inspectProjectExecution(root, db)).rejects.toThrow();
     expect(seen).toHaveLength(count);
+    writeRouterConfig(root, origin, "synthetic-inventory-observer");
+    expect(await inspectProjectExecution(root, db)).toEqual({
+      status: "no_credentials",
+    });
+    expect(seen).toHaveLength(count);
   } finally {
     db.close();
     await new Promise<void>((done) => server.close(() => done()));
   }
+});
+
+it("refuses credential directories under the real checkout and does not revive keys after a same-origin replacement", () => {
+  const root = mkdtempSync(join(tmpdir(), "console-project-launch-"));
+  directories.push(root);
+  const workspace = join(root, "checkout");
+  const sibling = join(root, "checkout-sibling");
+  const link = join(root, "alias");
+  const inside = join(workspace, "private");
+  const bin = join(root, "bin");
+  for (const dir of [workspace, sibling, inside, bin])
+    mkdirSync(dir, { mode: 0o700 });
+  symlinkSync(workspace, link);
+  const touched = join(bin, "kilo-called");
+  const launcher = fileURLToPath(
+    new URL("../server/project-kilo.ts", import.meta.url),
+  );
+  const origin = "http://127.0.0.1:9321";
+  const env = {
+    PATH: `${bin}:/usr/bin:/bin`,
+    HOME: root,
+    TERM: "xterm-256color",
+  };
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { env, cwd: workspace });
+  git("init", "-q");
+  git(
+    "remote",
+    "add",
+    "origin",
+    "https://forgejo.creatidy.com/example/project.git",
+  );
+  // Deliberately report an unsupported version. Reaching this check is enough
+  // to distinguish a disjoint layout from refusal before any child or secret.
+  writeFileSync(
+    join(bin, "kilo"),
+    '#!/bin/sh\n/usr/bin/touch "' + touched + '"\nprintf "test-stub\\n"\n',
+    { mode: 0o700 },
+  );
+  const launch = (state: string, temp: string) =>
+    spawnSync(process.execPath, [launcher, "launch", workspace], {
+      env: { ...env, CONSOLE_STATE_DIR: state, TMPDIR: temp },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+  for (const directory of [inside, sibling]) {
+    const { db } = openState(directory);
+    db.prepare(
+      "INSERT INTO owner (id,password_hash) VALUES (1,'synthetic')",
+    ).run();
+    db.prepare(
+      "INSERT INTO settings (name,value) VALUES ('project_profile_v1',?)",
+    ).run(
+      JSON.stringify({
+        revision: "a".repeat(32),
+        repository: "example/project",
+        model: "synthetic-model",
+      }),
+    );
+    db.close();
+    writeRouterConfig(directory, origin, "synthetic-inventory-observer");
+    const result = spawnSync(process.execPath, [launcher, "configure"], {
+      env: { ...env, CONSOLE_STATE_DIR: directory },
+      encoding: "utf8",
+      input: "synthetic-inference-client\nsynthetic-execution-observer\n",
+      timeout: 5000,
+    });
+    expect(result.status).toBe(0);
+  }
+  for (const [state, temp] of [
+    [inside, root],
+    [join(link, "private"), root],
+    [sibling, inside],
+    [sibling, link],
+  ] as const) {
+    expect(launch(state, temp).stderr).toContain(
+      "must be outside the project checkout",
+    );
+    expect(existsSync(touched)).toBe(false);
+    expect(
+      readdirSync(temp).some((name) => name.startsWith("console-kilo-")),
+    ).toBe(false);
+  }
+  clearRouterConfig(sibling);
+  writeRouterConfig(sibling, origin, "synthetic-inventory-observer");
+  expect(launch(sibling, root).stderr).toContain(
+    "Configure dedicated project keys for the current Router first",
+  );
+  expect(existsSync(touched)).toBe(false);
+  const configured = spawnSync(process.execPath, [launcher, "configure"], {
+    env: { ...env, CONSOLE_STATE_DIR: sibling },
+    encoding: "utf8",
+    input: "synthetic-inference-client\nsynthetic-execution-observer\n",
+    timeout: 5000,
+  });
+  expect(configured.status).toBe(0);
+  expect(launch(sibling, root).stderr).toContain("Install Kilo CLI 7.8.40");
+  expect(existsSync(touched)).toBe(true);
 });

@@ -22,11 +22,20 @@ export function readProjectCredentials(directory: string) {
   const pair = readPrivateJson(credentialsPath(directory)) as {
     revision?: unknown;
     origin?: unknown;
+    connection?: unknown;
     inference?: unknown;
     observer?: unknown;
   } | null;
   if (pair === null) return null;
-  const { revision: keyRevision, origin, inference, observer } = pair;
+  const {
+    revision: keyRevision,
+    origin,
+    connection,
+    inference,
+    observer,
+  } = pair;
+  if (typeof connection !== "string" || !/^[0-9a-f]{64}$/.test(connection))
+    return null;
   if (
     typeof keyRevision !== "string" ||
     !revision.test(keyRevision) ||
@@ -38,6 +47,12 @@ export function readProjectCredentials(directory: string) {
     inference === observer
   )
     throw new Error("Invalid project Router credentials");
+  const router = readRouterConfig(directory);
+  if (
+    router?.fileRevision !== connection ||
+    router.origin !== validateRouterOrigin(origin)
+  )
+    return null;
   return {
     revision: keyRevision,
     origin: validateRouterOrigin(origin),
@@ -176,8 +191,7 @@ export async function inspectProjectExecution(
   const profile = readProjectProfile(db);
   if (!profile) return { status: "no_profile" };
   const keys = readProjectCredentials(directory);
-  if (!keys || readRouterConfig(directory)?.origin !== keys.origin)
-    return { status: "no_credentials" };
+  if (!keys) return { status: "no_credentials" };
   const launch = readProjectLaunch(db);
   if (
     launch?.profile !== profile.revision ||
@@ -191,8 +205,7 @@ export async function inspectProjectExecution(
   if (
     readProjectProfile(db)?.revision !== profile.revision ||
     readProjectLaunch(db)?.id !== launch.id ||
-    readProjectCredentials(directory)?.revision !== keys.revision ||
-    readRouterConfig(directory)?.origin !== keys.origin
+    readProjectCredentials(directory)?.revision !== keys.revision
   )
     return { status: "changed" };
   return {

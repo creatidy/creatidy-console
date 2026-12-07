@@ -35,9 +35,10 @@ root and exact canonical Forgejo `origin`; it does not fetch, clone or delegate
 a Forgejo credential. This check is a local association, not proof of repository
 ownership or a trusted working tree. Kilo uses a disposable home, the one saved
 logical model, a single OpenAI-compatible provider and a dedicated inference
-client. The launcher does not use or change global Kilo configuration or attach
-to a daemon. The Router remains responsible for model availability and
-admission.
+client. The launcher requires Console state and its disposable home to be
+outside the real checkout. It does not use or change global Kilo configuration
+or attach to a daemon. The Router remains responsible for model availability,
+admission and enforcing the inference-only client grant.
 
 The supported version is
 [Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40).
@@ -56,11 +57,13 @@ not run inference. On explicit **Check latest launch**, Console uses a separate
 observer granted access to that inference client, calling the Router-owned
 [`POST /observer/v1/execution`](https://forgejo.creatidy.com/Creatidy/scarcity-router/src/commit/a7e6369e0e41140857ce71a10f287d91fb42a28c/docs/control-surface.md#L219-L246)
 for the captured IDs. The browser never supplies a request ID or a Router key.
-The newest launch supersedes earlier launches; a changed profile, Router origin
-or key pair invalidates the association. An unmatched or expired ID is
-unverified. The selected model is intent; the executed target is the Router's
-historical dispatch observation, not current availability, independent model
-attestation, Kernel outcome, or MI advice.
+The newest launch supersedes earlier launches; a changed profile, saved Router
+connection generation or key pair invalidates the association. Clearing or
+replacing a connection requires reconfiguring the project keys even if the
+replacement has the same origin. An unmatched or expired ID is unverified. The
+selected model is intent; the executed target is the Router's historical
+dispatch observation, not current availability, independent model attestation,
+Kernel outcome, or MI advice.
 
 ## Current Producer and Browser Boundary
 

@@ -101,20 +101,26 @@ the repository and exact logical Router model under **Development project**. The
 checkout must already exist and have the selected repository as its Forgejo
 `origin`. No Forgejo token or cloning is required for launch.
 
-At the Router, issue a dedicated inference client limited to the intended route
-or model, then issue a separate execution-only observer scoped to that client
-(`observe_execution_client_id`). Do not use the Console inventory key, an
-administrator credential or a provider API key. From the Console source
-directory, pass the two keys from a private file or secret manager on standard
-input, in order (inference first, execution observer second; one per line):
+At the Router, issue a dedicated inference client with
+`authorization.inference_only: true` and a restriction to the intended model or
+resource. Router provisions and enforces this policy; Console cannot verify the
+scope of an opaque key. Native worker lanes are unsupported. Issue a separate
+execution-only observer scoped to that client (`observe_execution_client_id`).
+Do not use the Console inventory key, an administrator credential or a provider
+API key. From the Console source directory, pass the two keys from a private
+file or secret manager on standard input, in order (inference first, execution
+observer second; one per line):
 
 ```bash
 npm run kilo:project -- configure < /private/path/to/two-key-input
 ```
 
 Use the same `CONSOLE_STATE_DIR` as the Console process when it is customized.
-Configuration uses the Router origin already saved in Console. For each launch,
-run one command; no model, Router endpoint or key is passed on the command line:
+Keep Console state and the temporary Kilo home outside the project checkout.
+Configuration uses the Router connection already saved in Console. Set up the
+project keys again after clearing or replacing that connection, even if its
+address is unchanged. For each launch, run one command; no model, Router
+endpoint or key is passed on the command line:
 
 ```bash
 npm run kilo:project -- launch /path/to/checkout

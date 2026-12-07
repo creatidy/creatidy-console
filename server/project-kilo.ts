@@ -8,7 +8,7 @@ import {
   rmSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { openState } from "./state.ts";
 import { readProjectProfile } from "./project-profile.ts";
 import { readRouterConfig, validObserverCredential } from "./router-config.ts";
@@ -26,6 +26,11 @@ const approvedKilo = "7.8.40";
 const safePath = "/usr/local/bin:/usr/bin:/bin";
 const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
 class LaunchRefused extends Error {}
+
+export function insideCheckout(workspace: string, directory: string) {
+  const path = relative(realpathSync(workspace), realpathSync(directory));
+  return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
 
 function exists(path: string) {
   try {
@@ -123,7 +128,9 @@ async function main() {
   let temporary: string | undefined;
   try {
     if (operation === "clear") {
+      db.exec("BEGIN IMMEDIATE");
       rmSync(credentialsPath(directory), { force: true });
+      db.exec("COMMIT");
       console.log(
         "Stored project Router keys removed. Revoke them at the Router to stop existing Kilo launches.",
       );
@@ -131,6 +138,7 @@ async function main() {
     }
     if (operation === "configure") {
       const keys = await readCredentialPair();
+      db.exec("BEGIN IMMEDIATE");
       const router = readRouterConfig(directory);
       if (!router)
         throw new LaunchRefused(
@@ -143,8 +151,10 @@ async function main() {
       replacePrivateJson(credentialsPath(directory), {
         revision: newId(),
         origin: router.origin,
+        connection: router.fileRevision,
         ...keys,
       });
+      db.exec("COMMIT");
       console.log("Project Router keys configured for the connected Router.");
       return;
     }
@@ -155,7 +165,7 @@ async function main() {
         "Save a development project in Console before launching Kilo.",
       );
     const keys = readProjectCredentials(directory);
-    if (!keys || readRouterConfig(directory)?.origin !== keys.origin)
+    if (!keys)
       throw new LaunchRefused(
         "Configure dedicated project keys for the current Router first.",
       );
@@ -182,6 +192,13 @@ async function main() {
       );
 
     temporary = mkdtempSync(join(tmpdir(), "console-kilo-"));
+    if (
+      insideCheckout(workspace, directory) ||
+      insideCheckout(workspace, temporary)
+    )
+      throw new LaunchRefused(
+        "Console state and the temporary Kilo home must be outside the project checkout.",
+      );
     const model = `${providerId}/${profile.model}`;
     const input = join(temporary, "launch.json");
     const config = {
@@ -250,8 +267,7 @@ async function main() {
     try {
       if (
         readProjectProfile(db)?.revision !== profile.revision ||
-        readProjectCredentials(directory)?.revision !== keys.revision ||
-        readRouterConfig(directory)?.origin !== keys.origin
+        readProjectCredentials(directory)?.revision !== keys.revision
       )
         throw new LaunchRefused(
           "Project configuration changed. Run the launcher again.",
