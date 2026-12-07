@@ -211,9 +211,6 @@ export default function RouterPanel({ expired }: { expired: () => void }) {
       active.current?.abort();
       active.current = null;
       setAnnouncement("");
-      setSaveState((previous) =>
-        previous === "pending" ? "uncertain" : previous,
-      );
       setView(null);
       setActivity(null);
     };

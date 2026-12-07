@@ -3536,9 +3536,6 @@ it.skipIf(!existsSync(chrome))(
         .press("Enter");
       expect(await observerKey.inputValue()).toBe("");
       expect(await page.content()).not.toContain(key);
-      const replacementKey = "synthetic-browser-replacement-key";
-      const committedSettings = Promise.withResolvers();
-      const releaseSettings = Promise.withResolvers();
       const setSettingsVisibility = (value) =>
         page.evaluate((visibility) => {
           Object.defineProperty(document, "visibilityState", {
@@ -3548,48 +3545,71 @@ it.skipIf(!existsSync(chrome))(
           document.dispatchEvent(new Event("visibilitychange"));
         }, value);
       const settingsRoute = "**/api/router/settings";
-      await page.route(settingsRoute, async (route) => {
-        try {
-          const response = await route.fetch({ timeout: 5000 });
-          committedSettings.resolve(response.status());
-          await releaseSettings.promise;
-          await route.abort().catch(() => {});
-        } catch (error) {
-          committedSettings.reject(error);
-        }
-      });
-      try {
-        await observerKey.fill(replacementKey);
-        await page
-          .getByRole("button", { name: "Save observer settings" })
-          .press("Enter");
-        expect(await committedSettings.promise).toBe(204);
-        expect(
-          JSON.parse(readFileSync(join(state, "router.json"), "utf8")),
-        ).toEqual({ origin: routerOrigin, credential: replacementKey });
-        await setSettingsVisibility("hidden");
-        await observerKey.waitFor({ state: "detached" });
-        releaseSettings.resolve();
-        await setSettingsVisibility("visible");
-        await page
-          .getByRole("status", { name: "Router settings save status" })
-          .filter({ hasText: /Console could not confirm the save/ })
-          .waitFor();
-        const editObserver = page.getByRole("button", {
-          name: "Edit observer settings",
+      const statusRoute = "**/api/router";
+      for (const interruption of ["hidden", "read-failure"]) {
+        const replacementKey = `synthetic-browser-replacement-${interruption}`;
+        const committedSettings = Promise.withResolvers();
+        const releaseSettings = Promise.withResolvers();
+        await page.route(settingsRoute, async (route) => {
+          try {
+            const response = await route.fetch({ timeout: 5000 });
+            committedSettings.resolve(response.status());
+            await releaseSettings.promise;
+            await route.abort().catch(() => {});
+          } catch (error) {
+            committedSettings.reject(error);
+          }
         });
-        expect(await editObserver.isDisabled()).toBe(true);
-        expect(await observerKey.count()).toBe(0);
-        expect(await page.content()).not.toContain(replacementKey);
-        expect(calls).toBe(1); // The foreground check does not verify with Router.
-        await page
-          .getByRole("button", { name: "Dismiss save warning" })
-          .press("Enter");
-        await editObserver.press("Enter");
-        expect(await observerKey.inputValue()).toBe("");
-      } finally {
-        releaseSettings.resolve();
-        await page.unroute(settingsRoute);
+        try {
+          await observerKey.fill(replacementKey);
+          await page
+            .getByRole("button", { name: "Save observer settings" })
+            .press("Enter");
+          expect(await committedSettings.promise).toBe(204);
+          expect(
+            JSON.parse(readFileSync(join(state, "router.json"), "utf8")),
+          ).toEqual({ origin: routerOrigin, credential: replacementKey });
+          if (interruption === "hidden") await setSettingsVisibility("hidden");
+          else {
+            await page.route(statusRoute, (route) => route.abort("failed"));
+            await page.clock.runFor(10000);
+            await page
+              .getByText(/Console could not retrieve Router status/)
+              .waitFor();
+            expect(await page.evaluate(() => document.visibilityState)).toBe(
+              "visible",
+            );
+          }
+          await observerKey.waitFor({ state: "detached" });
+          releaseSettings.resolve();
+          if (interruption === "hidden") await setSettingsVisibility("visible");
+          else {
+            await page.unroute(statusRoute);
+            await page
+              .getByRole("button", { name: "Retry Router status" })
+              .press("Enter");
+          }
+          await page
+            .getByRole("status", { name: "Router settings save status" })
+            .filter({ hasText: /Console could not confirm the save/ })
+            .waitFor();
+          const editObserver = page.getByRole("button", {
+            name: "Edit observer settings",
+          });
+          expect(await editObserver.isDisabled()).toBe(true);
+          expect(await observerKey.count()).toBe(0);
+          expect(await page.content()).not.toContain(replacementKey);
+          expect(calls).toBe(1); // Reconciliation does not verify with Router.
+          await page
+            .getByRole("button", { name: "Dismiss save warning" })
+            .press("Enter");
+          await editObserver.press("Enter");
+          expect(await observerKey.inputValue()).toBe("");
+        } finally {
+          releaseSettings.resolve();
+          await page.unroute(settingsRoute);
+          await page.unroute(statusRoute);
+        }
       }
       await page
         .getByRole("button", { name: "Close observer settings" })

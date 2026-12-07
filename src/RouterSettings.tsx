@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type FormEvent,
+  type SetStateAction,
+} from "react";
 
 export type ObserverSaveState =
   "pending" | "saved" | "conflict" | "uncertain" | null;
@@ -15,7 +22,7 @@ export default function RouterSettings({
   revision: string;
   reconcile: () => void;
   expired: () => void;
-  reportSave: (state: ObserverSaveState) => void;
+  reportSave: Dispatch<SetStateAction<ObserverSaveState>>;
   editBlocked: boolean;
 }) {
   const [draft, setDraft] = useState<{
@@ -26,7 +33,15 @@ export default function RouterSettings({
   const [saving, setSaving] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), []);
+  useLayoutEffect(
+    () => () => {
+      if (!active.current) return;
+      active.current.abort();
+      // Discard the editor and its request, not the fact that a write may exist.
+      reportSave((state) => (state === "pending" ? "uncertain" : state));
+    },
+    [reportSave],
+  );
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
