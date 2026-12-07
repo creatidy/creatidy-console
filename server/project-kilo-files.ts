@@ -1,0 +1,71 @@
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+
+export const completionId = /^chatcmpl-[0-9a-f]{32}$/;
+export const receiptLimit = 8;
+
+export function readPrivateJson(path: string): unknown {
+  let fd: number;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      (info.mode & 0o077) !== 0 ||
+      info.uid !== process.getuid?.()
+    )
+      throw new Error("Unsafe local Kilo state");
+    const bytes = Buffer.alloc(12289);
+    let end = 0;
+    while (end < bytes.length) {
+      const read = readSync(fd, bytes, end, bytes.length - end, null);
+      if (!read) break;
+      end += read;
+    }
+    if (end === bytes.length) throw new Error("Local Kilo state is too large");
+    return JSON.parse(bytes.toString("utf8", 0, end));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function replacePrivateJson(path: string, value: unknown) {
+  const next = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(next, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(next, path);
+  } finally {
+    rmSync(next, { force: true });
+  }
+}
+
+export function readCompletionIds(path: string): string[] {
+  const ids = readPrivateJson(path);
+  if (ids === null) return [];
+  if (
+    !Array.isArray(ids) ||
+    ids.length > receiptLimit ||
+    !ids.every((id) => typeof id === "string" && completionId.test(id)) ||
+    new Set(ids).size !== ids.length
+  )
+    throw new Error("Invalid local Kilo receipts");
+  return ids;
+}

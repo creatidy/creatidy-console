@@ -334,6 +334,51 @@ it.skipIf(!existsSync(chrome))(
         .waitFor();
       expect(await repository.inputValue()).toBe("example/synthetic-project");
       expect(await model.inputValue()).toBe("sr-pin:synthetic/compact+v1");
+      const checkLaunch = page.getByRole("button", {
+        name: "Check latest launch",
+      });
+      const launchStatus = page.getByRole("status", {
+        name: "Kilo execution check",
+      });
+      await checkLaunch.press("Enter");
+      await launchStatus
+        .getByText(
+          /Configure the dedicated inference and execution observer keys/,
+        )
+        .waitFor();
+      await page.route(
+        "**/api/project-execution",
+        async (route) => {
+          expect(route.request().method()).toBe("POST");
+          expect(route.request().postData()).toBeNull();
+          await route.fulfill({
+            json: {
+              status: "checked",
+              selected: {
+                repository: "example/synthetic-project",
+                model: "selected-logical",
+              },
+              requests: [
+                {
+                  status: "confirmed",
+                  target: {
+                    resource_id: "resource",
+                    provider: "strata",
+                    model: "actual-backend",
+                    variant: "unconfigured",
+                  },
+                },
+                { status: "unverified" },
+              ],
+            },
+          });
+        },
+        { times: 1 },
+      );
+      await checkLaunch.press("Enter");
+      await page.getByText(/Selected for launch: selected-logical/).waitFor();
+      await page.getByText(/Executed Router target: actual-backend/).waitFor();
+      await page.getByText(/Router did not confirm this request/).waitFor();
       async function interruptProfileSave(nextModel, interrupt) {
         const receiptReady = Promise.withResolvers();
         const releaseReceipt = Promise.withResolvers();

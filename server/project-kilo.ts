@@ -1,0 +1,325 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { openState } from "./state.ts";
+import { readProjectProfile } from "./project-profile.ts";
+import { readRouterConfig, validObserverCredential } from "./router-config.ts";
+import { replacePrivateJson } from "./project-kilo-files.ts";
+import { providerId } from "./project-kilo-plugin.ts";
+import {
+  credentialsPath,
+  readProjectCredentials,
+  readProjectLaunch,
+  runDirectory,
+} from "./project-execution.ts";
+
+const newId = () => randomBytes(16).toString("hex");
+const approvedKilo = "7.8.40";
+const safePath = "/usr/local/bin:/usr/bin:/bin";
+const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
+class LaunchRefused extends Error {}
+
+function exists(path: string) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+export function checkoutMatches(workspace: string, repository: string) {
+  try {
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: workspace,
+        env: {
+          ...localEnv,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        },
+        encoding: "utf8",
+        timeout: 2500,
+        maxBuffer: 4096,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).replace(/\n$/, "");
+    if (git("rev-parse", "--show-toplevel") !== workspace) return false;
+    const origin = git(
+      "config",
+      "--local",
+      "--no-includes",
+      "--get-all",
+      "remote.origin.url",
+    );
+    return [
+      `https://forgejo.creatidy.com/${repository}`,
+      `https://forgejo.creatidy.com/${repository}.git`,
+      `ssh://git@forgejo.creatidy.com:2222/${repository}.git`,
+    ].includes(origin);
+  } catch {
+    return false;
+  }
+}
+
+async function readCredentialPair() {
+  if (process.stdin.isTTY)
+    throw new LaunchRefused(
+      "Provide the two dedicated Router keys on standard input, not as command arguments.",
+    );
+  const chunks: Buffer[] = [];
+  let length = 0;
+  for await (const chunk of process.stdin) {
+    const part = Buffer.from(chunk);
+    length += part.length;
+    if (length > 8196) throw new LaunchRefused("Invalid Router key input.");
+    chunks.push(part);
+  }
+  const keys = Buffer.concat(chunks)
+    .toString("utf8")
+    .replace(/\r?\n$/, "")
+    .split(/\r?\n/);
+  const [inference, observer] = keys;
+  if (
+    keys.length !== 2 ||
+    !inference ||
+    !observer ||
+    inference === observer ||
+    !keys.every(validObserverCredential)
+  )
+    throw new LaunchRefused(
+      "Provide one dedicated inference key followed by a distinct execution observer key.",
+    );
+  return { inference, observer };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const operation = args[0];
+  if (
+    process.platform !== "linux" ||
+    !(
+      (args.length === 1 &&
+        (operation === "configure" || operation === "clear")) ||
+      (args.length === 2 && operation === "launch")
+    )
+  )
+    throw new LaunchRefused(
+      "Use npm run kilo:project -- configure|clear, or npm run kilo:project -- launch /path/to/checkout, on Linux or WSL2.",
+    );
+  const directory = resolve(
+    process.env.CONSOLE_STATE_DIR ??
+      join(homedir(), ".local", "share", "creatidy-console"),
+  );
+  const { db } = openState(directory, Date.now, true);
+  let temporary: string | undefined;
+  try {
+    if (operation === "clear") {
+      rmSync(credentialsPath(directory), { force: true });
+      console.log(
+        "Stored project Router keys removed. Revoke them at the Router to stop existing Kilo launches.",
+      );
+      return;
+    }
+    if (operation === "configure") {
+      const keys = await readCredentialPair();
+      const router = readRouterConfig(directory);
+      if (!router)
+        throw new LaunchRefused(
+          "Configure the Router connection in Console first.",
+        );
+      if ([keys.inference, keys.observer].includes(router.credential))
+        throw new LaunchRefused(
+          "Do not reuse the Router inventory observer key.",
+        );
+      replacePrivateJson(credentialsPath(directory), {
+        revision: newId(),
+        origin: router.origin,
+        ...keys,
+      });
+      console.log("Project Router keys configured for the connected Router.");
+      return;
+    }
+
+    const profile = readProjectProfile(db);
+    if (!profile)
+      throw new LaunchRefused(
+        "Save a development project in Console before launching Kilo.",
+      );
+    const keys = readProjectCredentials(directory);
+    if (!keys || readRouterConfig(directory)?.origin !== keys.origin)
+      throw new LaunchRefused(
+        "Configure dedicated project keys for the current Router first.",
+      );
+    if (
+      !/^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,255}$/.test(profile.model) ||
+      profile.model.startsWith("sr-pin:")
+    )
+      throw new LaunchRefused(
+        "Select an exact logical Router model in Console.",
+      );
+    const workspace = realpathSync(resolve(args[1]!));
+    if (!checkoutMatches(workspace, profile.repository))
+      throw new LaunchRefused(
+        "Use the root of a local checkout whose origin matches the saved Forgejo repository.",
+      );
+    if (
+      exists("/etc/kilo") ||
+      [".kilo", ".kilocode"].some((name) =>
+        exists(join(workspace, name, "mcp.json")),
+      )
+    )
+      throw new LaunchRefused(
+        "This scoped profile does not launch with managed Kilo settings or legacy workspace MCP configuration.",
+      );
+
+    temporary = mkdtempSync(join(tmpdir(), "console-kilo-"));
+    const model = `${providerId}/${profile.model}`;
+    const input = join(temporary, "launch.json");
+    const config = {
+      plugin: [new URL("./project-kilo-plugin.ts", import.meta.url).href],
+      enabled_providers: [providerId],
+      model,
+      small_model: model,
+      provider: {
+        [providerId]: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "Creatidy Console / Scarcity Router",
+          options: { baseURL: `${keys.origin}/v1` },
+          models: { [profile.model]: { name: profile.model } },
+        },
+      },
+      autoupdate: false,
+      share: "disabled",
+      permission: {
+        "*": "deny",
+        read: "ask",
+        glob: "ask",
+        grep: "ask",
+        external_directory: "deny",
+      },
+    };
+    const env = {
+      ...localEnv,
+      PATH:
+        (process.env.PATH ?? safePath)
+          .split(delimiter)
+          .filter(isAbsolute)
+          .join(delimiter) || safePath,
+      HOME: temporary,
+      XDG_CONFIG_HOME: join(temporary, "config"),
+      XDG_DATA_HOME: join(temporary, "data"),
+      XDG_STATE_HOME: join(temporary, "state"),
+      XDG_CACHE_HOME: join(temporary, "cache"),
+      TERM: process.env.TERM || "xterm-256color",
+      KILO_NO_DAEMON: "1",
+      KILO_DISABLE_MODELS_FETCH: "1",
+      KILO_DISABLE_PROJECT_CONFIG: "1",
+      KILO_DISABLE_AUTOUPDATE: "1",
+      CONSOLE_KILO_INPUT: input,
+      KILO_CONFIG_CONTENT: JSON.stringify(config),
+    };
+    let version = "";
+    try {
+      version = execFileSync("kilo", ["--version"], {
+        env,
+        cwd: temporary,
+        timeout: 5000,
+        maxBuffer: 4096,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      /* Report a fixed, non-secret installation error below. */
+    }
+    if (version !== approvedKilo)
+      throw new LaunchRefused(
+        `Install Kilo CLI ${approvedKilo} on the trusted PATH for this profile.`,
+      );
+    const id = newId();
+    const run = runDirectory(directory, id);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (
+        readProjectProfile(db)?.revision !== profile.revision ||
+        readProjectCredentials(directory)?.revision !== keys.revision ||
+        readRouterConfig(directory)?.origin !== keys.origin
+      )
+        throw new LaunchRefused(
+          "Project configuration changed. Run the launcher again.",
+        );
+      const previous = readProjectLaunch(db);
+      mkdirSync(run, { mode: 0o700 });
+      replacePrivateJson(input, {
+        inference: keys.inference,
+        origin: keys.origin,
+        model: profile.model,
+        receipt: join(run, "ids.json"),
+      });
+      db.prepare(
+        "INSERT INTO settings (name, value) VALUES ('project_launch_v1', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+      ).run(
+        JSON.stringify({
+          id,
+          profile: profile.revision,
+          credentials: keys.revision,
+        }),
+      );
+      db.exec("COMMIT");
+      if (previous)
+        rmSync(runDirectory(directory, previous.id), {
+          recursive: true,
+          force: true,
+        });
+    } catch (error) {
+      if (db.isTransaction) {
+        db.exec("ROLLBACK");
+        rmSync(run, { recursive: true, force: true });
+      }
+      throw error;
+    }
+    const child = spawn("kilo", [workspace, "--model", model], {
+      env,
+      cwd: temporary,
+      stdio: "inherit",
+    });
+    const stop = (signal: NodeJS.Signals) => child.kill(signal);
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    for (const signal of signals) process.on(signal, stop);
+    try {
+      process.exitCode = await new Promise<number>((resolveChild) => {
+        child.once("error", () => resolveChild(1));
+        child.once("close", (code, signal) =>
+          resolveChild(code ?? (signal === "SIGINT" ? 130 : 1)),
+        );
+      });
+    } finally {
+      for (const signal of signals) process.off(signal, stop);
+    }
+  } finally {
+    db.close();
+    if (temporary) rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    // Filesystem, SQLite and child process errors can contain private paths.
+    console.error(
+      error instanceof LaunchRefused
+        ? error.message
+        : "Local Kilo operation failed. Check the Console state and local checkout.",
+    );
+    process.exitCode = 1;
+  }
+}

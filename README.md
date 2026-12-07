@@ -92,3 +92,41 @@ or producer integration functionality.
 Licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and the
 [reuse record](docs/decisions.md). No proprietary DemandTrace code/assets are
 copied.
+
+## Launch a Saved Development Project
+
+Use a trusted Linux or WSL2 checkout with Kilo CLI 7.8.40 on `PATH`. Set up the
+local Console owner, configure the loopback Router observer in Console, and save
+the repository and exact logical Router model under **Development project**. The
+checkout must already exist and have the selected repository as its Forgejo
+`origin`. No Forgejo token or cloning is required for launch.
+
+At the Router, issue a dedicated inference client limited to the intended route
+or model, then issue a separate execution-only observer scoped to that client
+(`observe_execution_client_id`). Do not use the Console inventory key, an
+administrator credential or a provider API key. From the Console source
+directory, pass the two keys from a private file or secret manager on standard
+input, in order (inference first, execution observer second; one per line):
+
+```bash
+npm run kilo:project -- configure < /private/path/to/two-key-input
+```
+
+Use the same `CONSOLE_STATE_DIR` as the Console process when it is customized.
+Configuration uses the Router origin already saved in Console. For each launch,
+run one command; no model, Router endpoint or key is passed on the command line:
+
+```bash
+npm run kilo:project -- launch /path/to/checkout
+```
+
+In **Development project**, select **Check latest launch** to see the selected
+model and Router-confirmed target for each captured request, including tool
+continuations. No request or decision ID is entered. Only the newest launch is
+shown. The launch uses Kilo's normal terminal interface with an isolated profile
+and local provider plugin, no other provider and no project MCP; it is not an OS
+sandbox. This profile permits prompted read/search tools, not shell or editor
+tools. Managed Kilo config and legacy workspace MCP configuration are refused.
+Use `npm run kilo:project -- clear` to remove the locally stored pair and revoke
+both grants at Router when no longer needed. Removing the local pair does not
+revoke keys already held by a running Kilo process.

@@ -9,7 +9,8 @@ import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { isLoopbackListener, isLoopbackOrigin } from "./loopback.ts";
 import { openState } from "./state.ts";
-import { parseProjectProfile } from "./project-profile.ts";
+import { parseProjectProfile, readProjectProfile } from "./project-profile.ts";
+import { inspectProjectExecution } from "./project-execution.ts";
 import { createRouterObserver, RouterRefreshBusy } from "./router.ts";
 import {
   clearedRouterRevision,
@@ -248,15 +249,6 @@ export async function createApp(options: AppOptions) {
     };
   };
   const sessionSigner = new Signer(String(signing));
-  const readProjectProfile = () => {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE name = 'project_profile_v1'")
-      .get();
-    if (!row) return null;
-    const profile = parseProjectProfile(JSON.parse(String(row.value)));
-    if (!profile?.revision) throw new Error("Invalid saved project profile");
-    return profile;
-  };
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url;
     if (
@@ -298,7 +290,7 @@ export async function createApp(options: AppOptions) {
       return reply.code(401).send({ error: "Login required" });
     if (route === "/api/router") return reply.send(routerObserver.view());
     if (route === "/api/project-profile")
-      return reply.send({ profile: readProjectProfile() });
+      return reply.send({ profile: readProjectProfile(db) });
     return reply.send({
       authenticated: true,
       snapshotStatus: snapshotStatus(),
@@ -500,7 +492,7 @@ export async function createApp(options: AppOptions) {
     const input = parseProjectProfile(request.body);
     if (!input)
       return reply.code(400).send({ error: "Invalid project profile" });
-    const previous = readProjectProfile();
+    const previous = readProjectProfile(db);
     if (input.revision !== (previous?.revision ?? ""))
       return reply.code(409).send({ error: "Project profile changed" });
     const profile = { ...input, revision: randomBytes(16).toString("hex") };
@@ -519,6 +511,33 @@ export async function createApp(options: AppOptions) {
     if (result.changes !== 1)
       return reply.code(409).send({ error: "Project profile changed" });
     return { profile };
+  });
+  let projectObservation = false;
+  app.post("/api/project-execution", async (request, reply) => {
+    if (!localConsoleOrigin())
+      return reply.code(403).send({ error: "Local Console required" });
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    if (request.body !== undefined || request.url !== "/api/project-execution")
+      return reply.code(400).send({ error: "Execution check takes no input" });
+    if (projectObservation)
+      return reply
+        .code(429)
+        .send({ error: "Execution check already in progress" });
+    projectObservation = true;
+    try {
+      const evidence = await inspectProjectExecution(
+        options.stateDirectory,
+        db,
+      );
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      return evidence;
+    } catch {
+      return reply.code(503).send({ error: "Execution check unavailable" });
+    } finally {
+      projectObservation = false;
+    }
   });
   app.get("/api/router", async (_request, reply) =>
     reply.code(401).send({ error: "Login required" }),

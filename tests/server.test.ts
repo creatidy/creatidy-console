@@ -123,6 +123,32 @@ describe("authenticated application", () => {
         cookie: String(login.headers["set-cookie"]).split(";")[0]!,
       };
       const read = () => active.inject({ url, headers: auth });
+      const observe = (
+        requestHeaders: typeof auth | typeof headers,
+        payload?: object,
+      ) =>
+        active.inject({
+          method: "POST",
+          url: "/api/project-execution",
+          headers: payload
+            ? requestHeaders
+            : Object.fromEntries(
+                Object.entries(requestHeaders).filter(
+                  ([key]) => key !== "content-type",
+                ),
+              ),
+          ...(payload ? { payload } : {}),
+        });
+      expect((await observe(headers)).statusCode).toBe(401);
+      expect(
+        (await observe({ ...auth, origin: "https://example.invalid" }))
+          .statusCode,
+      ).toBe(403);
+      expect(
+        (await observe(auth, { request_id: "chatcmpl-" + "a".repeat(32) }))
+          .statusCode,
+      ).toBe(400);
+      expect((await observe(auth)).json()).toEqual({ status: "no_profile" });
       const save = (payload: object, requestHeaders = auth) =>
         active.inject({
           method: "POST",

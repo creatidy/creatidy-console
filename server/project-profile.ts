@@ -31,3 +31,14 @@ export function parseProjectProfile(value: unknown): ProjectProfile | null {
     return null;
   return { revision, repository, model };
 }
+
+export function readProjectProfile(db: DatabaseSync) {
+  const row = db
+    .prepare("SELECT value FROM settings WHERE name = 'project_profile_v1'")
+    .get();
+  if (!row) return null;
+  const profile = parseProjectProfile(JSON.parse(String(row.value)));
+  if (!profile?.revision) throw new Error("Invalid saved project profile");
+  return profile;
+}
+import type { DatabaseSync } from "node:sqlite";

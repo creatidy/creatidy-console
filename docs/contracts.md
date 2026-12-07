@@ -27,6 +27,41 @@ permissions or execution grants. Saving a model is not checking its availability
 or policy, connecting to Forgejo or Router, handing off to Kilo, giving MI
 advice, or verifying a run.
 
+### Scoped Kilo Handoff
+
+The operator starts the installed Kilo CLI from a trusted Console checkout. The
+launcher reads the current saved revision and checks the local checkout's Git
+root and exact canonical Forgejo `origin`; it does not fetch, clone or delegate
+a Forgejo credential. This check is a local association, not proof of repository
+ownership or a trusted working tree. Kilo uses a disposable home, the one saved
+logical model, a single OpenAI-compatible provider and a dedicated inference
+client. The launcher does not use or change global Kilo configuration or attach
+to a daemon. The Router remains responsible for model availability and
+admission.
+
+The supported version is
+[Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40).
+The local provider plugin uses its documented
+[configuration hook](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
+and the bundled
+[OpenAI-compatible stream metadata extractor](https://github.com/vercel/ai/blob/%40ai-sdk%2Fopenai-compatible%402.0.54/packages/openai-compatible/src/chat/openai-compatible-metadata-extractor.ts).
+It contacts the configured loopback Router directly, never follows redirects,
+and records only the last eight distinct completion IDs for the latest launch.
+Tool calls and their continuations have distinct IDs. An ID is not a receipt of
+execution by itself. Neither prompts, replies, nor Kilo session exports are
+copied into Console state.
+
+The local authenticated `POST /api/project-execution` takes no input and does
+not run inference. On explicit **Check latest launch**, Console uses a separate
+observer granted access to that inference client, calling the Router-owned
+[`POST /observer/v1/execution`](https://forgejo.creatidy.com/Creatidy/scarcity-router/src/commit/a7e6369e0e41140857ce71a10f287d91fb42a28c/docs/control-surface.md#L219-L246)
+for the captured IDs. The browser never supplies a request ID or a Router key.
+The newest launch supersedes earlier launches; a changed profile, Router origin
+or key pair invalidates the association. An unmatched or expired ID is
+unverified. The selected model is intent; the executed target is the Router's
+historical dispatch observation, not current availability, independent model
+attestation, Kernel outcome, or MI advice.
+
 ## Current Producer and Browser Boundary
 
 Owner decision 2026-11-08 approves a Console-owned authenticated application

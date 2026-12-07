@@ -6,6 +6,7 @@ import {
   type FormEvent,
 } from "react";
 import type { ProjectProfile } from "../server/project-profile";
+import type { ProjectExecution } from "../server/project-execution";
 
 const endpoint = "/api/project-profile";
 const unconfirmedSave =
@@ -299,12 +300,118 @@ function ProfileEditor({
           <button type="submit" aria-disabled={saving || needsReload.current}>
             Save project profile
           </button>
-          <p>
-            Task-fit advice and executed model are unavailable in this editor.
-            No Kilo handoff is configured.
-          </p>
+          <p>Task-fit advice is not available in this editor.</p>
         </form>
       )}
+      {profile && (
+        <ProjectExecutionCheck key={profile.revision} expired={expired} />
+      )}
     </>
+  );
+}
+
+const executionNotices = {
+  no_profile: "Save a project profile before launching Kilo.",
+  no_credentials:
+    "Configure the dedicated inference and execution observer keys for the current Router, then launch Kilo again.",
+  no_launch:
+    "No Kilo launch matches the current saved profile and Router keys.",
+  changed:
+    "The project launch or connection changed during the check. Check again.",
+  unverified:
+    "Router did not confirm this request. It may be incomplete, expired, or outside this observer's scope.",
+  denied:
+    "Router denied the execution observation. Check the dedicated observer key.",
+  unavailable:
+    "Execution observation unavailable. Check the Router connection and version.",
+};
+
+function ProjectExecutionCheck({ expired }: { expired: () => void }) {
+  const active = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<ProjectExecution | null>(null);
+  const [notice, setNotice] = useState("");
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function check() {
+    if (active.current || document.visibilityState !== "visible") return;
+    const request = new AbortController();
+    active.current = request;
+    const visible = () =>
+      !request.signal.aborted && document.visibilityState === "visible";
+    setBusy(true);
+    setResult(null);
+    setNotice("Checking the latest Kilo launch.");
+    try {
+      const response = await fetch("/api/project-execution", {
+        method: "POST",
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
+      });
+      if (!visible()) return;
+      if (response.status === 401) return expired();
+      if (!response.ok) throw new Error();
+      const evidence = (await response.json()) as ProjectExecution;
+      if (!visible()) return;
+      setResult(evidence);
+      setNotice(
+        evidence.status !== "checked"
+          ? executionNotices[evidence.status]
+          : evidence.requests.length
+            ? "Router execution check finished."
+            : "No completed Kilo request captured yet.",
+      );
+    } catch {
+      if (visible()) setNotice(executionNotices.unavailable);
+    } finally {
+      active.current = null;
+      if (visible()) setBusy(false);
+    }
+  }
+
+  return (
+    <section aria-labelledby="project-execution-heading">
+      <h3 id="project-execution-heading">Kilo launch and Router execution</h3>
+      <p>
+        From the Console source directory on Linux or WSL2, launch Kilo in the
+        local checkout for this saved repository:
+      </p>
+      <p>
+        <code>npm run kilo:project -- launch /path/to/checkout</code>
+      </p>
+      <button type="button" aria-disabled={busy} onClick={() => void check()}>
+        Check latest launch
+      </button>
+      <p role="status" aria-label="Kilo execution check">
+        {notice}
+      </p>
+      {result?.status === "checked" && (
+        <>
+          <p>
+            Selected for launch: <strong>{result.selected.model}</strong> (
+            {result.selected.repository}).
+          </p>
+          {result.requests.length > 0 && (
+            <ol aria-label="Recent Router requests in this Kilo launch">
+              {result.requests.map((request, index) => (
+                <li key={index}>
+                  {request.status === "confirmed" ? (
+                    <>
+                      Executed Router target:{" "}
+                      <strong>{request.target.model}</strong> (
+                      {request.target.provider}, {request.target.resource_id},{" "}
+                      {request.target.variant}).
+                    </>
+                  ) : (
+                    executionNotices[request.status]
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
+      )}
+    </section>
   );
 }
