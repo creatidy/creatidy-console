@@ -55,6 +55,7 @@ export function readProjectCredentials(directory: string) {
     return null;
   return {
     revision: keyRevision,
+    connection,
     origin: validateRouterOrigin(origin),
     inference,
     observer,

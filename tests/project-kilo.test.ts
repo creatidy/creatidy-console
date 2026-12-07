@@ -14,8 +14,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
-import { completionExtractor } from "../server/project-kilo-plugin.ts";
-import { replacePrivateJson } from "../server/project-kilo-files.ts";
+import plugin, {
+  completionExtractor,
+  providerId,
+} from "../server/project-kilo-plugin.ts";
+import {
+  privateFileRevision,
+  replacePrivateJson,
+} from "../server/project-kilo-files.ts";
 import {
   credentialsPath,
   inspectProjectExecution,
@@ -31,9 +37,59 @@ import { openState } from "../server/state.ts";
 const id = (character: string) => `chatcmpl-${character.repeat(32)}`;
 const directories: string[] = [];
 afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   for (const dir of directories.splice(0))
     rmSync(dir, { recursive: true, force: true });
 });
+
+it.each(["connection", "pair", "clear"])(
+  "stops new requests from an open Kilo provider after %s changes",
+  async (change) => {
+    const root = mkdtempSync(join(tmpdir(), "console-project-provider-"));
+    directories.push(root);
+    const origin = "http://127.0.0.1:9321";
+    const connection = join(root, "router.json");
+    const pair = credentialsPath(root);
+    const input = join(root, "launch.json");
+    writeRouterConfig(root, origin, "synthetic-inventory-observer");
+    replacePrivateJson(pair, { fixture: true });
+    replacePrivateJson(input, {
+      origin,
+      model: "exact-model",
+      receipt: join(root, "ids.json"),
+      inference: "synthetic-inference-client",
+      connection: {
+        path: connection,
+        revision: privateFileRevision(connection),
+      },
+      pair: { path: pair, revision: privateFileRevision(pair) },
+    });
+    vi.stubEnv("CONSOLE_KILO_INPUT", input);
+    const transport = vi.fn(async () => new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", transport);
+    const options = { baseURL: `${origin}/v1` } as {
+      baseURL: string;
+      fetch?: typeof fetch;
+    };
+    (await plugin.server()).config({
+      provider: { [providerId]: { options, models: { "exact-model": {} } } },
+    });
+    const send = () =>
+      options.fetch!(`${origin}/v1/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "exact-model", stream: true }),
+      });
+    expect((await send()).ok).toBe(true);
+    expect(transport).toHaveBeenCalledOnce();
+    if (change === "connection")
+      writeRouterConfig(root, origin, "synthetic-inventory-observer");
+    if (change === "pair") replacePrivateJson(pair, { fixture: true });
+    if (change === "clear") rmSync(pair);
+    expect(send).toThrow("Project Router connection or keys changed");
+    expect(transport).toHaveBeenCalledOnce();
+  },
+);
 
 it("keeps independent stream IDs for a tool call and its continuation, not failed or partial streams", () => {
   const record = vi.fn();

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   constants,
   closeSync,
@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { fileRevision } from "./project-kilo-files.ts";
 
 export interface RouterConfig {
   origin: string;
@@ -21,11 +22,6 @@ export interface RouterConfig {
 }
 
 export const ROUTER_ADMIN_PROFILE = "local-admin-v1";
-
-const fileRevision = (info: { dev: bigint; ino: bigint; ctimeNs: bigint }) =>
-  createHash("sha256")
-    .update(`${info.dev}:${info.ino}:${info.ctimeNs}`)
-    .digest("hex");
 
 export function clearedRouterRevision(directory: string) {
   try {

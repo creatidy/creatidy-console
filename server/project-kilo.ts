@@ -12,7 +12,10 @@ import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { openState } from "./state.ts";
 import { readProjectProfile } from "./project-profile.ts";
 import { readRouterConfig, validObserverCredential } from "./router-config.ts";
-import { replacePrivateJson } from "./project-kilo-files.ts";
+import {
+  privateFileRevision,
+  replacePrivateJson,
+} from "./project-kilo-files.ts";
 import { providerId } from "./project-kilo-plugin.ts";
 import {
   credentialsPath,
@@ -273,12 +276,21 @@ async function main() {
           "Project configuration changed. Run the launcher again.",
         );
       const previous = readProjectLaunch(db);
+      const pairPath = credentialsPath(directory);
+      const pairRevision = privateFileRevision(pairPath);
+      if (!pairRevision)
+        throw new LaunchRefused("Project credential state is unavailable.");
       mkdirSync(run, { mode: 0o700 });
       replacePrivateJson(input, {
         inference: keys.inference,
         origin: keys.origin,
         model: profile.model,
         receipt: join(run, "ids.json"),
+        connection: {
+          path: join(directory, "router.json"),
+          revision: keys.connection,
+        },
+        pair: { path: pairPath, revision: pairRevision },
       });
       db.prepare(
         "INSERT INTO settings (name, value) VALUES ('project_launch_v1', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",

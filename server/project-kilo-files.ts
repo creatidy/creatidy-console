@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readSync,
   renameSync,
@@ -12,6 +13,32 @@ import {
 
 export const completionId = /^chatcmpl-[0-9a-f]{32}$/;
 export const receiptLimit = 8;
+
+export const fileRevision = (info: {
+  dev: bigint;
+  ino: bigint;
+  ctimeNs: bigint;
+}) =>
+  createHash("sha256")
+    .update(`${info.dev}:${info.ino}:${info.ctimeNs}`)
+    .digest("hex");
+
+export function privateFileRevision(path: string) {
+  try {
+    const info = lstatSync(path, { bigint: true });
+    if (
+      !info.isFile() ||
+      info.nlink !== 1n ||
+      (info.mode & 0o077n) !== 0n ||
+      !process.getuid ||
+      info.uid !== BigInt(process.getuid())
+    )
+      return null;
+    return fileRevision(info);
+  } catch {
+    return null;
+  }
+}
 
 export function readPrivateJson(path: string): unknown {
   let fd: number;

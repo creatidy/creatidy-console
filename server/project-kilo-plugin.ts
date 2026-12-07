@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import {
   completionId,
+  privateFileRevision,
   readCompletionIds,
   readPrivateJson,
   receiptLimit,
@@ -71,6 +72,8 @@ export default {
         origin: string;
         model: string;
         receipt: string;
+        connection: { path: string; revision: string };
+        pair: { path: string; revision: string };
       } | null;
       if (!settings) throw new Error("Missing local launch");
       const endpoint = `${settings.origin}/v1/chat/completions`;
@@ -91,6 +94,17 @@ export default {
         if (request.model !== settings.model || request.stream !== true)
           throw new Error("Request outside the selected Router model");
         const headers = new Headers(init.headers);
+        if (
+          [settings.connection, settings.pair].some(
+            (binding) =>
+              !binding ||
+              !/^[0-9a-f]{64}$/.test(binding.revision) ||
+              privateFileRevision(binding.path) !== binding.revision,
+          )
+        )
+          throw new Error(
+            "Project Router connection or keys changed. Relaunch Kilo.",
+          );
         headers.set("Authorization", `Bearer ${settings.inference}`);
         return fetch(endpoint, { ...init, headers, redirect: "error" });
       };

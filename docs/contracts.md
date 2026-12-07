@@ -47,10 +47,10 @@ The local provider plugin uses its documented
 and the bundled
 [OpenAI-compatible stream metadata extractor](https://github.com/vercel/ai/blob/%40ai-sdk%2Fopenai-compatible%402.0.54/packages/openai-compatible/src/chat/openai-compatible-metadata-extractor.ts).
 It contacts the configured loopback Router directly, never follows redirects,
-and records only the last eight distinct completion IDs for the latest launch.
-Tool calls and their continuations have distinct IDs. An ID is not a receipt of
-execution by itself. Neither prompts, replies, nor Kilo session exports are
-copied into Console state.
+and records only the last eight distinct finish-bearing response IDs on stream
+flush for the latest launch. Tool calls and their continuations have distinct
+IDs. An ID is not a receipt of execution by itself. Neither prompts, replies,
+nor Kilo session exports are copied into Console state.
 
 The local authenticated `POST /api/project-execution` takes no input and does
 not run inference. On explicit **Check latest launch**, Console uses a separate
@@ -64,6 +64,11 @@ replacement has the same origin. An unmatched or expired ID is unverified. The
 selected model is intent; the executed target is the Router's historical
 dispatch observation, not current availability, independent model attestation,
 Kernel outcome, or MI advice.
+
+Before each new model request, an open Kilo launch checks the saved connection
+and credential-file revisions without reading the observer key. A change or
+unreadable binding blocks new inference requests; it does not cancel in-flight
+requests or revoke grants on Router.
 
 ## Current Producer and Browser Boundary
 
