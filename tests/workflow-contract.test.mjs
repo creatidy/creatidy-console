@@ -866,6 +866,21 @@ describe("non-approval assessment contract", () => {
       expect(gate).toContain(requirement);
   });
 
+  test("one COMMENT limitation can contain concerns with different dispositions", () => {
+    expect(architect).toContain(
+      "assign each material concern in a limitation string a separate `limitations[n].concerns[m]` reference",
+    );
+    expect(architect).toContain(
+      "`limitations[1].concerns[0]` with `IN_SCOPE_FIX` and `limitations[1].concerns[1]` with `NEEDS_EVIDENCE`",
+    );
+    expect(gate).toContain(
+      "Match each `limitations[n].concerns[m]` to its concern in the unchanged original COMMENT limitation",
+    );
+    expect(gate).toContain(
+      "Multiple concerns in one string require separate references and independently validated dispositions",
+    );
+  });
+
   test("a non-actionable request for changes preserves the verdict without inventing a patch", () => {
     expect(procedure).toContain(
       "`REQUEST_CHANGES` leaves no actionable finding or owner decision, preserve the original verdict and advice and go to step 8 without a patch",

@@ -54,13 +54,20 @@ For every finding and material concern in COMMENT limitations:
 Return only a JSON object with integer `review_ordinal`, strings
 `reviewed_head`, `reviewed_base`, `review_verdict` echoing the original review,
 an `assessments` array and a `limitations` array of strings. Each assessment has
-one zero-based `reference` such as `findings[0]` or `limitations[1]`, strings
-`mandate`, `contract_or_risk`, `scope_and_root_cause`, `evidence_gap` (empty if
-none), and `recommendation`, plus an `evidence` array of source-backed strings.
-Its `disposition` is one of `IN_SCOPE_FIX`, `NO_MATERIAL_FINDING`,
-`NEEDS_EVIDENCE`, or `OWNER_DECISION_NEEDED`. A `NEEDS_EVIDENCE` assessment must
-state what was checked, what is unresolved and the next authorized check. Use
-empty assessments only when there are no concerns to assess. If a technical
-limitation prevents assessment, identify the blocked references and required
-sources in `limitations`; do not present partial coverage as complete. Do not
-return a replacement review or readiness verdict.
+one zero-based `reference` such as `findings[0]` or
+`limitations[1].concerns[0]`, strings `mandate`, `contract_or_risk`,
+`scope_and_root_cause`, `evidence_gap` (empty if none), and `recommendation`,
+plus an `evidence` array of source-backed strings. Its `disposition` is one of
+`IN_SCOPE_FIX`, `NO_MATERIAL_FINDING`, `NEEDS_EVIDENCE`, or
+`OWNER_DECISION_NEEDED`. A `NEEDS_EVIDENCE` assessment must state what was
+checked, what is unresolved and the next authorized check.
+
+For COMMENT, assign each material concern in a limitation string a separate
+`limitations[n].concerns[m]` reference in order of appearance, starting at zero
+within that string. Identify the corresponding concern in `contract_or_risk`.
+For example, one limitation may need `limitations[1].concerns[0]` with
+`IN_SCOPE_FIX` and `limitations[1].concerns[1]` with `NEEDS_EVIDENCE`. Use empty
+assessments only when there are no concerns to assess. If a technical limitation
+prevents assessment, identify the blocked references and required sources in
+`limitations`; do not present partial coverage as complete. Do not return a
+replacement review or readiness verdict.

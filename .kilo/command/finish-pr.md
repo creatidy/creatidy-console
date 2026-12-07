@@ -161,16 +161,19 @@ assessment inputs against canonical evidence.
 Validate the structured advice against the agent contract, including echoed
 ordinal, SHAs and verdict, field types, dispositions and unique references to
 the original review. Require coverage of every finding and every material
-COMMENT concern, including those judged immaterial or outside the mandate.
-`NEEDS_EVIDENCE` must name verified evidence, an unresolved gap and a concrete
-next check. Accept empty assessments only when there are no concerns to assess.
-Technically prevented or incomplete coverage is not usable, even if the JSON is
-valid. In the existing excluded ledger record advice and technical attempts
-beside the unchanged original review and its ordinal. Missing, invalid or
-incomplete advice is a Class A failure: apply bounded recovery on the same
-frozen review and report `BLOCKED` if authorized paths are exhausted. The
-assessment does not consume a whole-PR review ordinal; never bypass the gate
-with parent self-assessment or a new whole-PR review.
+COMMENT concern, including those judged immaterial or outside the mandate. Match
+each `limitations[n].concerns[m]` to its concern in the unchanged original
+COMMENT limitation. Multiple concerns in one string require separate references
+and independently validated dispositions; the limitation index alone does not
+establish coverage. `NEEDS_EVIDENCE` must name verified evidence, an unresolved
+gap and a concrete next check. Accept empty assessments only when there are no
+concerns to assess. Technically prevented or incomplete coverage is not usable,
+even if the JSON is valid. In the existing excluded ledger record advice and
+technical attempts beside the unchanged original review and its ordinal.
+Missing, invalid or incomplete advice is a Class A failure: apply bounded
+recovery on the same frozen review and report `BLOCKED` if authorized paths are
+exhausted. The assessment does not consume a whole-PR review ordinal; never
+bypass the gate with parent self-assessment or a new whole-PR review.
 
 Verify cited evidence before relying on advice. Out-of-mandate or immaterial
 concerns do not justify patches. Obtain available evidence within existing
