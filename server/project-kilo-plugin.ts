@@ -9,8 +9,73 @@ import {
   receiptLimit,
   replacePrivateJson,
 } from "./project-kilo-files.ts";
+import type { RequestKind } from "./project-kilo-files.ts";
 
 export const providerId = "console-sr";
+const localPurpose = "x-console-kilo-purpose";
+
+type Invocation = {
+  agent: string;
+  sessionID: string;
+  message: { sessionID: string };
+  model: { providerID: string; limit: { output: number } };
+};
+
+// Router's pinned SSE writer emits one complete JSON object per data line.
+// Observe it on the response's own stream, without changing bytes sent to Kilo.
+function captureResponse(response: Response, record: (id: string) => void) {
+  if (
+    !response.ok ||
+    !response.body ||
+    !response.headers.get("content-type")?.startsWith("text/event-stream")
+  )
+    return response;
+  const decoder = new TextDecoder();
+  const extractor = completionExtractor(record).createStreamExtractor();
+  let pending = "";
+  let ignored = false;
+  let done = false;
+  const body = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        controller.enqueue(chunk);
+        if (ignored) return;
+        pending += decoder.decode(chunk, { stream: true });
+        let end: number;
+        while ((end = pending.indexOf("\n")) !== -1) {
+          const line = pending.slice(0, end).replace(/\r$/, "");
+          pending = pending.slice(end + 1);
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trimStart();
+          if (data === "[DONE]" && !done) {
+            done = true;
+            continue;
+          }
+          if (done || data.length > 1024 * 1024) {
+            ignored = true;
+            break;
+          }
+          try {
+            extractor.processChunk(JSON.parse(data));
+          } catch {
+            ignored = true;
+            break;
+          }
+        }
+        if (pending.length > 1024 * 1024) ignored = true;
+        if (ignored) pending = "";
+      },
+      flush() {
+        if (done && !ignored && !pending.trim()) extractor.buildMetadata();
+      },
+    }),
+  );
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
 
 async function receiveInferenceKey() {
   const bytes = Buffer.alloc(4097);
@@ -92,6 +157,29 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
   return {
     id: "console-project-receipts",
     server: async () => ({
+      "chat.params": async (
+        input: Invocation,
+        output: { maxOutputTokens?: number | undefined },
+      ) => {
+        // This profile supplies no real ceiling. Kilo synthesizes a fallback
+        // only for its zero-limit model; leave capability policy to Router.
+        if (
+          input.model.providerID === providerId &&
+          input.model.limit.output === 0
+        )
+          output.maxOutputTokens = undefined;
+      },
+      "chat.headers": async (
+        input: Invocation,
+        output: { headers: Record<string, string> },
+      ) => {
+        if (
+          input.model.providerID === providerId &&
+          input.sessionID === input.message.sessionID &&
+          !["title", "summary", "compaction"].includes(input.agent)
+        )
+          output.headers[localPurpose] = "interactive";
+      },
       async config(config: {
         mcp?: unknown;
         agent?: unknown;
@@ -138,7 +226,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         const baseURL = `${validateRouterOrigin(settings.origin)}/v1`;
         const endpoint = `${baseURL}/chat/completions`;
         const inference = await (inferenceKey ??= readKey());
-        const guardedFetch = (url: string, init?: RequestInit) => {
+        const guardedFetch = async (url: string, init?: RequestInit) => {
           if (
             url !== endpoint ||
             init?.method !== "POST" ||
@@ -149,32 +237,46 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           if (request.model !== settings.model || request.stream !== true)
             throw new Error("Request outside the selected Router model");
           const headers = new Headers(init.headers);
+          const interactive = headers.get(localPurpose) === "interactive";
+          headers.delete(localPurpose);
           if (!bindingsAreCurrent())
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
           headers.set("Authorization", `Bearer ${inference}`);
-          return fetch(endpoint, { ...init, headers, redirect: "error" });
+          const response = await fetch(endpoint, {
+            ...init,
+            headers,
+            redirect: "error",
+          });
+          if (!interactive) return response;
+          // A current tool result is at the end of the wire prompt. Earlier
+          // turns can contain tool results too; don't use them as attribution.
+          const kind =
+            request.messages?.at(-1)?.role === "tool"
+              ? "tool_continuation"
+              : "interactive";
+          return captureResponse(response, (id) => record(id, kind));
         };
-        const metadataExtractor = completionExtractor((id) => {
+        const record = (id: string, kind: RequestKind) => {
           try {
             const ids = readCompletionIds(settings.receipt);
-            if (!ids.includes(id))
+            if (!ids.some((entry) => entry.id === id))
               replacePrivateJson(
                 settings.receipt,
-                [...ids, id].slice(-receiptLimit),
+                [...ids, { id, kind }].slice(-receiptLimit),
               );
           } catch {
             // A superseded or unwritable receipt must not change the model reply.
           }
-        });
+        };
         // Kilo can continue after a failed config hook. Publish the only
         // allowed provider atomically, after both guards are installed.
         (config.provider ??= {})[providerId] = {
           npm: "@ai-sdk/openai-compatible",
           name: "Creatidy Console / Scarcity Router",
           models: { [settings.model]: { name: settings.model } },
-          options: { baseURL, fetch: guardedFetch, metadataExtractor },
+          options: { baseURL, fetch: guardedFetch },
         };
       },
     }),

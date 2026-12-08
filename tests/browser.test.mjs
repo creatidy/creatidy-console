@@ -361,6 +361,7 @@ it.skipIf(!existsSync(chrome))(
               requests: [
                 {
                   status: "confirmed",
+                  kind: "interactive",
                   target: {
                     resource_id: "resource",
                     provider: "strata",
@@ -368,7 +369,7 @@ it.skipIf(!existsSync(chrome))(
                     variant: "unconfigured",
                   },
                 },
-                { status: "unverified" },
+                { status: "unverified", kind: "tool_continuation" },
               ],
             },
           });
@@ -378,7 +379,9 @@ it.skipIf(!existsSync(chrome))(
       await checkLaunch.press("Enter");
       await page.getByText(/Selected for launch: selected-logical/).waitFor();
       await page.getByText(/Executed Router target: actual-backend/).waitFor();
-      await page.getByText(/Router did not confirm this request/).waitFor();
+      await page
+        .getByText(/Tool continuation: Router did not confirm this request/)
+        .waitFor();
       const historical = page.getByRole("group", {
         name: "Historical Kilo execution snapshot",
       });

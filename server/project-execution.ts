@@ -3,7 +3,11 @@ import { request as httpsRequest } from "node:https";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { readCompletionIds, readPrivateJson } from "./project-kilo-files.ts";
+import {
+  type RequestKind,
+  readCompletionIds,
+  readPrivateJson,
+} from "./project-kilo-files.ts";
 import { type ProjectProfile, readProjectProfile } from "./project-profile.ts";
 import {
   readRouterConfig,
@@ -151,7 +155,7 @@ export type ProjectExecution =
   | {
       status: "checked";
       selected: Pick<ProjectProfile, "repository" | "model">;
-      requests: Check[];
+      requests: (Check & { kind: RequestKind })[];
     };
 
 async function observe(
@@ -255,7 +259,9 @@ export async function inspectProjectExecution(
   const ids = readCompletionIds(
     join(runDirectory(directory, launch.id), "ids.json"),
   );
-  const requests = await Promise.all(ids.map((id) => observe(keys, id)));
+  const requests = await Promise.all(
+    ids.map(async ({ id, kind }) => ({ ...(await observe(keys, id)), kind })),
+  );
   settleProjectLaunch(directory, db);
   if (
     readProjectProfile(db)?.revision !== profile.revision ||

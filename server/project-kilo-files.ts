@@ -94,14 +94,23 @@ export function replacePrivateJson(
   }
 }
 
-export function readCompletionIds(path: string): string[] {
+export type RequestKind = "interactive" | "tool_continuation";
+export type CompletionReceipt = { id: string; kind: RequestKind };
+
+export function readCompletionIds(path: string): CompletionReceipt[] {
   const ids = readPrivateJson(path);
   if (ids === null) return [];
   if (
     !Array.isArray(ids) ||
     ids.length > receiptLimit ||
-    !ids.every((id) => typeof id === "string" && completionId.test(id)) ||
-    new Set(ids).size !== ids.length
+    !ids.every(
+      (entry) =>
+        entry &&
+        typeof entry.id === "string" &&
+        completionId.test(entry.id) &&
+        (entry.kind === "interactive" || entry.kind === "tool_continuation"),
+    ) ||
+    new Set(ids.map((entry) => entry.id)).size !== ids.length
   )
     throw new Error("Invalid local Kilo receipts");
   return ids;

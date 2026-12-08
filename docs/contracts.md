@@ -48,14 +48,15 @@ not the npm shim. The launcher passes the inference key over a bounded anonymous
 descriptor, not in command arguments, process environment or launch files.
 Abrupt process termination can leave temporary session data, but the launch
 manifest stores no credentials. The local provider plugin uses its documented
-[configuration hook](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
-and the bundled
-[OpenAI-compatible stream metadata extractor](https://github.com/vercel/ai/blob/%40ai-sdk%2Fopenai-compatible%402.0.54/packages/openai-compatible/src/chat/openai-compatible-metadata-extractor.ts).
-It contacts the configured loopback Router directly, never follows redirects,
-and records only the last eight distinct finish-bearing response IDs on stream
-flush for the latest launch. Tool calls and their continuations have distinct
-IDs. An ID is not a receipt of execution by itself. Neither prompts, replies,
-nor Kilo session exports are copied into Console state.
+[configuration and chat hooks](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
+and the bundled OpenAI-compatible provider. It does not impose Kilo's fallback
+output ceiling on a model with no configured limit. It contacts the configured
+loopback Router directly, never follows redirects, and records only the last
+eight distinct finish-bearing interactive response IDs and their bounded request
+kind on a completed Router stream. Ancillary title requests are not execution
+evidence for the interactive turn. Tool calls and their continuations have
+distinct IDs. An ID is not a receipt of execution by itself. Neither prompts,
+replies, nor Kilo session exports are copied into Console state.
 
 The local authenticated `POST /api/project-execution` takes no input and does
 not run inference. On explicit **Check latest launch**, Console uses a separate

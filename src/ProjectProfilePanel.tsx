@@ -411,6 +411,9 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
             <ol aria-label="Router requests captured by this check">
               {result.evidence.requests.map((request, index) => (
                 <li key={index}>
+                  {request.kind === "tool_continuation"
+                    ? "Tool continuation: "
+                    : "Interactive request: "}
                   {request.status === "confirmed" ? (
                     <>
                       Executed Router target:{" "}

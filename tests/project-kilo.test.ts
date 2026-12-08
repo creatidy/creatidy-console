@@ -40,6 +40,10 @@ import {
 import { openState } from "../server/state.ts";
 
 const id = (character: string) => `chatcmpl-${character.repeat(32)}`;
+const entry = (
+  requestId: string,
+  kind: "interactive" | "tool_continuation" = "interactive",
+) => ({ id: requestId, kind });
 const directories: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -100,7 +104,9 @@ it.each(["connection", "pair", "clear"])(
       writeRouterConfig(root, origin, "synthetic-inventory-observer");
     if (change === "pair") replacePrivateJson(pair, { fixture: true });
     if (change === "clear") rmSync(pair);
-    expect(send).toThrow("Project Router connection or keys changed");
+    await expect(send()).rejects.toThrow(
+      "Project Router connection or keys changed",
+    );
     expect(transport).toHaveBeenCalledOnce();
   },
 );
@@ -132,6 +138,110 @@ it("keeps independent stream IDs for a tool call and its continuation, not faile
   failed.buildMetadata();
   mixed.buildMetadata();
   expect(record.mock.calls).toEqual([[id("a")], [id("b")]]);
+});
+
+it("keeps interactive wire receipts separate from title requests and preserves an explicit model limit", async () => {
+  const root = mkdtempSync(join(tmpdir(), "console-project-attribution-"));
+  directories.push(root);
+  const origin = "http://127.0.0.1:9321";
+  const connection = join(root, "router.json");
+  const pair = credentialsPath(root);
+  const input = join(root, "launch.json");
+  const receipt = join(root, "ids.json");
+  writeRouterConfig(root, origin, "synthetic-inventory-observer");
+  replacePrivateJson(pair, {});
+  replacePrivateJson(input, {
+    origin,
+    model: "exact-model",
+    receipt,
+    connection: { path: connection, revision: privateFileRevision(connection) },
+    pair: { path: pair, revision: privateFileRevision(pair) },
+  });
+  vi.stubEnv("CONSOLE_KILO_INPUT", input);
+  const invocation = {
+    agent: "build",
+    sessionID: "synthetic-session",
+    message: { sessionID: "synthetic-session" },
+    model: { providerID: providerId, limit: { output: 0 } },
+  };
+  const hook = await projectKiloPlugin(
+    async () => "synthetic-inference-client",
+  ).server();
+  const params = { maxOutputTokens: 32000 };
+  await hook["chat.params"](invocation, params);
+  expect(params.maxOutputTokens).toBeUndefined();
+  const explicit = { maxOutputTokens: 32000 };
+  await hook["chat.params"](
+    { ...invocation, model: { ...invocation.model, limit: { output: 32000 } } },
+    explicit,
+  );
+  expect(explicit.maxOutputTokens).toBe(32000);
+  const config: { provider?: Record<string, unknown> } = {};
+  await hook.config(config);
+  const { options } = config.provider![providerId] as {
+    options: { fetch: typeof fetch };
+  };
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).has("x-console-kilo-purpose")).toBe(
+        false,
+      );
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streams.push(controller);
+          },
+        }),
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      );
+    }),
+  );
+  const user = { headers: {} };
+  const title = { headers: {} };
+  await hook["chat.headers"](invocation, user);
+  await hook["chat.headers"](
+    { ...invocation, agent: "title", sessionID: "title-synthetic-session" },
+    title,
+  );
+  const send = async (headers: HeadersInit, role: string) =>
+    options.fetch(`${origin}/v1/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: "exact-model",
+        stream: true,
+        messages: [
+          { role: "tool", content: "previous turn" },
+          { role, content: "latest" },
+        ],
+      }),
+    });
+  const interactive = (await send(user.headers, "user")).text();
+  const ancillary = (await send(title.headers, "user")).text();
+  const continued = (await send(user.headers, "tool")).text();
+  const wire = (requestId: string) =>
+    `data: ${JSON.stringify({ id: requestId, choices: [{ finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
+  const finish = (index: number, requestId: string) => {
+    const text = wire(requestId);
+    streams[index]!.enqueue(new TextEncoder().encode(text.slice(0, 17)));
+    streams[index]!.enqueue(new TextEncoder().encode(text.slice(17)));
+    streams[index]!.close();
+  };
+  finish(1, id("b"));
+  expect(await ancillary).toBe(wire(id("b")));
+  expect(existsSync(receipt)).toBe(false);
+  finish(2, id("c"));
+  expect(await continued).toBe(wire(id("c")));
+  finish(0, id("a"));
+  expect(await interactive).toBe(wire(id("a")));
+  expect(JSON.parse(readFileSync(receipt, "utf8"))).toEqual([
+    entry(id("c"), "tool_continuation"),
+    entry(id("a")),
+  ]);
 });
 
 it("leaves the canonical file intact and removes an exclusively created partial staging write", () => {
@@ -244,16 +354,24 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
     });
     const receipt = join(dir, "ids.json");
     const ids = ["a", "b", "c", "d", "e"].map(id);
-    replacePrivateJson(receipt, ids);
+    replacePrivateJson(
+      receipt,
+      ids.map((requestId) =>
+        entry(
+          requestId,
+          requestId === id("c") ? "tool_continuation" : "interactive",
+        ),
+      ),
+    );
     expect(await inspectProjectExecution(root, db)).toEqual({
       status: "checked",
       selected: { repository: profile.repository, model: profile.model },
       requests: [
-        { status: "confirmed", target },
-        { status: "unavailable" },
-        { status: "unverified" },
-        { status: "denied" },
-        { status: "unavailable" },
+        { status: "confirmed", kind: "interactive", target },
+        { status: "unavailable", kind: "interactive" },
+        { status: "unverified", kind: "tool_continuation" },
+        { status: "denied", kind: "interactive" },
+        { status: "unavailable", kind: "interactive" },
       ],
     });
     expect(seen).toHaveLength(ids.length);
@@ -460,7 +578,7 @@ try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) {
     const old = runDirectory(sibling, original);
     mkdirSync(old, { mode: 0o700 });
     const receipt = join(old, "ids.json");
-    replacePrivateJson(receipt, [id("d")]);
+    replacePrivateJson(receipt, [entry(id("d"))]);
     stageProjectLaunch(db, record);
     settleProjectLaunch(sibling, db);
     expect(readProjectLaunch(db)).toEqual(record);
@@ -485,7 +603,9 @@ try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) {
       );
       expect(readProjectLaunch(db)).toEqual(record);
       expect(readProjectLaunch(db, true)).toBeNull();
-      expect(JSON.parse(readFileSync(receipt, "utf8"))).toEqual([id("d")]);
+      expect(JSON.parse(readFileSync(receipt, "utf8"))).toEqual([
+        entry(id("d")),
+      ]);
       expect(
         readdirSync(sibling).filter((name) => name.startsWith("project-run-")),
       ).toEqual([`project-run-${original}`]);
@@ -497,7 +617,7 @@ try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) {
     expect(readProjectLaunch(db)).toEqual(record);
     const next = runDirectory(sibling, newId);
     mkdirSync(next, { mode: 0o700 });
-    replacePrivateJson(join(next, "ids.json"), [id("e")]);
+    replacePrivateJson(join(next, "ids.json"), [entry(id("e"))]);
     settleProjectLaunch(sibling, db);
     expect(readProjectLaunch(db)?.id).toBe(newId);
     expect(readProjectLaunch(db, true)).toBeNull();
@@ -520,7 +640,7 @@ if (bytes.toString('utf8', 0, count) !== expected + '\\n' || contents.includes(e
 const timeout = setTimeout(() => process.exit(8), 8000);
 process.once('SIGUSR2', () => {
   clearTimeout(timeout);
-  fs.writeFileSync(file, JSON.stringify(['${id("f")}']), { mode: 0o600 });
+  fs.writeFileSync(file, JSON.stringify([${JSON.stringify(entry(id("f")))}]), { mode: 0o600 });
   process.exit(0);
 });
 console.log('child waiting', process.pid);
@@ -574,7 +694,7 @@ console.log('child waiting', process.pid);
       expect(readProjectLaunch(db)).toEqual(pending);
       expect(
         JSON.parse(readFileSync(join(pendingRun, "ids.json"), "utf8")),
-      ).toEqual([id("f")]);
+      ).toEqual([entry(id("f"))]);
       expect(readFileSync(abandonedInput, "utf8")).not.toContain(
         "synthetic-inference-client",
       );
