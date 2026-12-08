@@ -136,8 +136,11 @@ function exists(path: string) {
   }
 }
 
-export function checkoutMatches(workspace: string, repository: string) {
+function checkoutIdentity(workspace: string, repository: string) {
   try {
+    if (realpathSync(workspace) !== workspace) return null;
+    const root = lstatSync(workspace, { bigint: true });
+    if (!root.isDirectory()) return null;
     const git = (...args: string[]) =>
       execFileSync("git", args, {
         cwd: workspace,
@@ -151,7 +154,7 @@ export function checkoutMatches(workspace: string, repository: string) {
         maxBuffer: 4096,
         stdio: ["ignore", "pipe", "ignore"],
       }).replace(/\n$/, "");
-    if (git("rev-parse", "--show-toplevel") !== workspace) return false;
+    if (git("rev-parse", "--show-toplevel") !== workspace) return null;
     const origin = git(
       "config",
       "--local",
@@ -159,13 +162,19 @@ export function checkoutMatches(workspace: string, repository: string) {
       "--get-all",
       "remote.origin.url",
     );
-    return [
-      `https://forgejo.creatidy.com/${repository}`,
-      `https://forgejo.creatidy.com/${repository}.git`,
-      `ssh://git@forgejo.creatidy.com:2222/${repository}.git`,
-    ].includes(origin);
+    if (
+      ![
+        `https://forgejo.creatidy.com/${repository}`,
+        `https://forgejo.creatidy.com/${repository}.git`,
+        `ssh://git@forgejo.creatidy.com:2222/${repository}.git`,
+      ].includes(origin)
+    )
+      return null;
+    const current = lstatSync(workspace, { bigint: true });
+    if (current.dev !== root.dev || current.ino !== root.ino) return null;
+    return `${root.dev}:${root.ino}:${origin}`;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -250,7 +259,9 @@ export async function projectKiloCommand(
       throw new LaunchRefused(
         "Save a development project in Console before configuring or launching Kilo.",
       );
-    if (!workspace || !checkoutMatches(workspace, profile.repository))
+    const checkout =
+      workspace && checkoutIdentity(workspace, profile.repository);
+    if (!workspace || !checkout)
       throw new LaunchRefused(
         "Use the root of a local checkout whose origin matches the saved Forgejo repository.",
       );
@@ -260,7 +271,7 @@ export async function projectKiloCommand(
       db.exec("BEGIN IMMEDIATE");
       if (
         readProjectProfile(db)?.revision !== profile.revision ||
-        !checkoutMatches(workspace, profile.repository) ||
+        checkoutIdentity(workspace, profile.repository) !== checkout ||
         insideCheckout(workspace, directory)
       )
         throw new LaunchRefused(
@@ -382,6 +393,10 @@ export async function projectKiloCommand(
       )
         throw new LaunchRefused(
           "Project configuration changed. Run the launcher again.",
+        );
+      if (checkoutIdentity(workspace, profile.repository) !== checkout)
+        throw new LaunchRefused(
+          "The project checkout changed during Kilo startup. Verify its Git origin and launch again.",
         );
       const previous = readProjectLaunch(db, true);
       const pairPath = credentialsPath(directory);

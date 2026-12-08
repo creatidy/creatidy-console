@@ -37,7 +37,8 @@ ownership or a trusted working tree. Kilo uses a disposable home, the one saved
 logical model, a single OpenAI-compatible provider and a dedicated inference
 client. The launcher requires Console state and its disposable home to be
 outside the real checkout. Key configuration also verifies the checkout and
-state path before accepting or storing credentials. The launcher does not use or
+state path before accepting or storing credentials. The launcher revalidates the
+canonical directory identity and Git origin at handoff. It does not use or
 change global Kilo configuration or attach to a daemon. The Router remains
 responsible for model availability, admission and enforcing the inference-only
 client grant.
@@ -50,7 +51,10 @@ Abrupt process termination can leave temporary session data, but the launch
 manifest stores no credentials. The local provider plugin uses its documented
 [configuration and chat hooks](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
 and the bundled OpenAI-compatible provider. It does not impose Kilo's fallback
-output ceiling on a model with no configured limit. It contacts the configured
+output ceiling on a model with no configured limit. Before each completion it
+uses the inference key for `GET /v1/models` and requires the exact ID to be
+listed as a logical model, not an alias. Discovery and admission are separate;
+Router retains the final admission decision. The plugin contacts the configured
 loopback Router directly, never follows redirects, and records only the last
 eight distinct finish-bearing interactive response IDs and their bounded request
 kind on a completed Router stream. Ancillary title requests are not execution

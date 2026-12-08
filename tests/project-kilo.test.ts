@@ -44,6 +44,19 @@ const entry = (
   requestId: string,
   kind: "interactive" | "tool_continuation" = "interactive",
 ) => ({ id: requestId, kind });
+const discovery = (shadowed = false) =>
+  Response.json({
+    object: "list",
+    data: [
+      {
+        id: "exact-model",
+        object: "model",
+        x_scarcity_router: shadowed
+          ? { kind: "routing_alias", logical_model_shadowed: true }
+          : { kind: "logical_model", schema_version: 2 },
+      },
+    ],
+  });
 const directories: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -74,7 +87,11 @@ it.each(["connection", "pair", "clear"])(
       pair: { path: pair, revision: privateFileRevision(pair) },
     });
     vi.stubEnv("CONSOLE_KILO_INPUT", input);
-    const transport = vi.fn(async () => new Response(null, { status: 200 }));
+    const transport = vi.fn(async (url: string) =>
+      url.endsWith("/models")
+        ? discovery()
+        : new Response(null, { status: 200 }),
+    );
     vi.stubGlobal("fetch", transport);
     const readKey = vi.fn(async () => "synthetic-inference-client");
     const plugin = projectKiloPlugin(readKey);
@@ -99,7 +116,10 @@ it.each(["connection", "pair", "clear"])(
         body: JSON.stringify({ model: "exact-model", stream: true }),
       });
     expect((await send()).ok).toBe(true);
-    expect(transport).toHaveBeenCalledOnce();
+    expect(transport.mock.calls.map(([url]) => url)).toEqual([
+      `${origin}/v1/models`,
+      `${origin}/v1/chat/completions`,
+    ]);
     if (change === "connection")
       writeRouterConfig(root, origin, "synthetic-inventory-observer");
     if (change === "pair") replacePrivateJson(pair, { fixture: true });
@@ -107,7 +127,7 @@ it.each(["connection", "pair", "clear"])(
     await expect(send()).rejects.toThrow(
       "Project Router connection or keys changed",
     );
-    expect(transport).toHaveBeenCalledOnce();
+    expect(transport).toHaveBeenCalledTimes(2);
   },
 );
 
@@ -182,12 +202,21 @@ it("keeps interactive wire receipts separate from title requests and preserves a
     options: { fetch: typeof fetch };
   };
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  let shadowed = true;
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (_url: string, init: RequestInit) => {
+    vi.fn(async (url: string, init: RequestInit) => {
       expect(new Headers(init.headers).has("x-console-kilo-purpose")).toBe(
         false,
       );
+      if (url === `${origin}/v1/models`) {
+        expect(init.method).toBe("GET");
+        expect(init.redirect).toBe("error");
+        expect(new Headers(init.headers).get("authorization")).toBe(
+          "Bearer synthetic-inference-client",
+        );
+        return discovery(shadowed);
+      }
       return new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
@@ -220,9 +249,19 @@ it("keeps interactive wire receipts separate from title requests and preserves a
         ],
       }),
     });
+  await expect(send(user.headers, "user")).rejects.toThrow(
+    "Select a non-alias model",
+  );
+  expect(streams).toHaveLength(0);
+  shadowed = false;
   const interactive = (await send(user.headers, "user")).text();
   const ancillary = (await send(title.headers, "user")).text();
   const continued = (await send(user.headers, "tool")).text();
+  shadowed = true;
+  await expect(send(user.headers, "tool")).rejects.toThrow(
+    "Select a non-alias model",
+  );
+  expect(streams).toHaveLength(3);
   const wire = (requestId: string) =>
     `data: ${JSON.stringify({ id: requestId, choices: [{ finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
   const finish = (index: number, requestId: string) => {
@@ -583,6 +622,34 @@ try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) {
     settleProjectLaunch(sibling, db);
     expect(readProjectLaunch(db)).toEqual(record);
     expect(readProjectLaunch(db, true)).toBeNull();
+    writeFileSync(
+      stub,
+      [
+        "#!/bin/sh",
+        'if test "$1" = --version; then',
+        `/usr/bin/git -C '${workspace}' remote set-url origin https://forgejo.creatidy.com/example/different.git`,
+        'printf "7.8.40\\n"; exit 0; fi',
+        'printf "unexpected interactive spawn\\n" >&2; exit 9',
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    const changed = launch(sibling, root);
+    expect(changed.status).toBe(1);
+    expect(changed.stderr).toContain(
+      "The project checkout changed during Kilo startup",
+    );
+    expect(changed.stderr).not.toContain("unexpected interactive spawn");
+    expect(readProjectLaunch(db)).toEqual(record);
+    expect(readProjectLaunch(db, true)).toBeNull();
+    expect(
+      readdirSync(sibling).filter((name) => name.startsWith("project-run-")),
+    ).toEqual([`project-run-${original}`]);
+    git(
+      "remote",
+      "set-url",
+      "origin",
+      "https://forgejo.creatidy.com/example/project.git",
+    );
     writeFileSync(
       join(bin, "kilo"),
       [

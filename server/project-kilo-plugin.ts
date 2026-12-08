@@ -14,6 +14,63 @@ import type { RequestKind } from "./project-kilo-files.ts";
 export const providerId = "console-sr";
 const localPurpose = "x-console-kilo-purpose";
 
+async function requireLogicalModel(
+  baseURL: string,
+  model: string,
+  inference: string,
+  signal?: AbortSignal | null,
+) {
+  const limit = 1024 * 1024;
+  let matches: {
+    x_scarcity_router?: { kind?: unknown; logical_model_shadowed?: unknown };
+  }[];
+  try {
+    const deadline = AbortSignal.timeout(3500);
+    const response = await fetch(`${baseURL}/models`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${inference}` },
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    });
+    if (!response.ok || !response.body) {
+      if (response.body) void response.body.cancel().catch(() => undefined);
+      throw new Error();
+    }
+    const reader = response.body.getReader();
+    const bytes = Buffer.alloc(limit);
+    let length = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (length + value.length > limit) throw new Error();
+        bytes.set(value, length);
+        length += value.length;
+      }
+    } finally {
+      void reader.cancel().catch(() => undefined);
+    }
+    const listing = JSON.parse(bytes.toString("utf8", 0, length));
+    if (listing?.object !== "list" || !Array.isArray(listing.data))
+      throw new Error();
+    matches = listing.data.filter(
+      (entry: { id?: unknown; object?: unknown } | null) => entry?.id === model,
+    );
+  } catch {
+    throw new Error(
+      "Unable to verify the selected model with Router. Check the inference key and Router connection.",
+    );
+  }
+  if (
+    matches.length !== 1 ||
+    matches[0]?.x_scarcity_router?.kind !== "logical_model" ||
+    matches[0].x_scarcity_router.logical_model_shadowed === true
+  )
+    throw new Error(
+      "Router did not list the selected ID as a logical model. Select a non-alias model in Console and relaunch Kilo.",
+    );
+}
+
 type Invocation = {
   agent: string;
   sessionID: string;
@@ -239,6 +296,16 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           const headers = new Headers(init.headers);
           const interactive = headers.get(localPurpose) === "interactive";
           headers.delete(localPurpose);
+          if (!bindingsAreCurrent())
+            throw new Error(
+              "Project Router connection or keys changed. Relaunch Kilo.",
+            );
+          await requireLogicalModel(
+            baseURL,
+            settings.model,
+            inference,
+            init.signal,
+          );
           if (!bindingsAreCurrent())
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
