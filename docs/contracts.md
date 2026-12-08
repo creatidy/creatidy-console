@@ -69,6 +69,10 @@ selected model is intent; the executed target is the Router's historical
 dispatch observation, not current availability, independent model attestation,
 Kernel outcome, or MI advice.
 
+Only one launch can be active per state directory. The launcher and Kilo hold
+the same Linux advisory lock, so a concurrent attempt cannot discard pending
+evidence from an active session.
+
 Before each new model request, an open Kilo launch checks the saved connection
 and credential-file revisions without reading the observer key. A change or
 unreadable binding blocks new inference requests; it does not cancel in-flight

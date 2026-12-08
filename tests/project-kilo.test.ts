@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -289,7 +289,7 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
   }
 });
 
-it("protects provisioning and prior launch evidence, and disables telemetry for every child", () => {
+it("protects provisioning and prior launch evidence, and disables telemetry for every child", async () => {
   const root = mkdtempSync(join(tmpdir(), "console-project-launch-"));
   directories.push(root);
   const workspace = join(root, "checkout");
@@ -450,7 +450,76 @@ it("protects provisioning and prior launch evidence, and disables telemetry for 
     expect(readProjectLaunch(db)?.id).toBe(newId);
     expect(readProjectLaunch(db, true)).toBeNull();
     expect(existsSync(old)).toBe(false);
+
+    // Keep an interactive child alive before its first receipt, then attempt
+    // a second launch both with and without the first Node wrapper alive.
+    writeFileSync(
+      join(bin, "kilo"),
+      `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] === '--version') { console.log('7.8.40'); process.exit(0); }
+const file = JSON.parse(fs.readFileSync(process.env.CONSOLE_KILO_INPUT, 'utf8')).receipt;
+const timeout = setTimeout(() => process.exit(8), 8000);
+process.once('SIGUSR2', () => {
+  clearTimeout(timeout);
+  fs.writeFileSync(file, JSON.stringify(['${id("f")}']), { mode: 0o600 });
+  process.exit(0);
+});
+console.log('child waiting', process.pid);
+`,
+      { mode: 0o700 },
+    );
+    const active = spawn(process.execPath, [launcher, "launch", workspace], {
+      env: { ...env, CONSOLE_STATE_DIR: sibling, TMPDIR: root },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const closed = new Promise((done) => active.once("close", done));
+    let childPid: number | undefined;
+    try {
+      childPid = await new Promise<number>((ready, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("Missing child barrier")),
+          4000,
+        );
+        active.stdout.once("data", (output: Buffer) => {
+          clearTimeout(timer);
+          const pid = /child waiting (\d+)/.exec(output.toString())?.[1];
+          if (pid) ready(Number(pid));
+          else reject(new Error("Unexpected child output"));
+        });
+      });
+      const pending = readProjectLaunch(db, true)!;
+      expect(pending.id).toMatch(/^[a-f0-9]{32}$/);
+      const pendingRun = runDirectory(sibling, pending.id);
+      expect(launch(sibling, root).stderr).toContain(
+        "A Kilo launch is already active",
+      );
+      active.kill("SIGKILL");
+      await new Promise((done) => active.once("exit", done));
+      expect(launch(sibling, root).stderr).toContain(
+        "A Kilo launch is already active",
+      );
+      expect(readProjectLaunch(db, true)).toEqual(pending);
+      expect(existsSync(pendingRun)).toBe(true);
+      process.kill(childPid, "SIGUSR2");
+      await closed;
+      childPid = undefined;
+      settleProjectLaunch(sibling, db);
+      expect(readProjectLaunch(db)).toEqual(pending);
+      expect(
+        JSON.parse(readFileSync(join(pendingRun, "ids.json"), "utf8")),
+      ).toEqual([id("f")]);
+    } finally {
+      if (childPid) {
+        try {
+          process.kill(childPid, "SIGTERM");
+        } catch {
+          /* Child already exited. */
+        }
+      }
+      if (active.exitCode === null && active.signalCode === null) active.kill();
+    }
   } finally {
     db.close();
   }
-});
+}, 12000);

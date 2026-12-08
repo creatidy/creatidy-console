@@ -1,9 +1,13 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   rmSync,
 } from "node:fs";
@@ -31,6 +35,48 @@ const approvedKilo = "7.8.40";
 const safePath = "/usr/local/bin:/usr/bin:/bin";
 const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
 class LaunchRefused extends Error {}
+
+function acquireLaunchLock(directory: string) {
+  const fd = openSync(
+    join(directory, "project-launch.lock"),
+    constants.O_RDONLY |
+      constants.O_CREAT |
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
+    0o600,
+  );
+  try {
+    const info = fstatSync(fd);
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      (info.mode & 0o077) !== 0 ||
+      info.uid !== process.getuid?.()
+    )
+      throw new LaunchRefused(
+        "The Kilo launch lock must be an owner-only regular file.",
+      );
+    // Both the launcher and Kilo hold this open file description, so an
+    // interrupted launcher cannot unlock a child still writing receipts.
+    const result = spawnSync("/usr/bin/flock", ["-n", "-E", "73", "3"], {
+      env: localEnv,
+      stdio: ["ignore", "ignore", "ignore", fd],
+      timeout: 5000,
+    });
+    if (result.status === 73)
+      throw new LaunchRefused(
+        "A Kilo launch is already active for this Console state directory.",
+      );
+    if (result.status !== 0)
+      throw new LaunchRefused(
+        "Kilo launch requires util-linux flock and a lock-capable local state directory.",
+      );
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
 
 export function insideCheckout(workspace: string, directory: string) {
   const path = relative(realpathSync(workspace), realpathSync(directory));
@@ -142,6 +188,7 @@ async function main() {
     );
   const { db } = openState(directory, Date.now, true);
   let temporary: string | undefined;
+  let launchLock: number | undefined;
   try {
     if (operation === "clear") {
       db.exec("BEGIN IMMEDIATE");
@@ -215,6 +262,7 @@ async function main() {
         "This scoped profile does not launch with managed Kilo settings or legacy workspace MCP configuration.",
       );
 
+    launchLock = acquireLaunchLock(directory);
     temporary = mkdtempSync(join(tmpdir(), "console-kilo-"));
     if (insideCheckout(workspace, temporary))
       throw new LaunchRefused(
@@ -333,7 +381,7 @@ async function main() {
     const child = spawn("kilo", [workspace, "--model", model], {
       env,
       cwd: temporary,
-      stdio: "inherit",
+      stdio: ["inherit", "inherit", "inherit", launchLock],
     });
     const stop = (signal: NodeJS.Signals) => child.kill(signal);
     const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -352,8 +400,12 @@ async function main() {
       settleProjectLaunch(directory, db, id);
     }
   } finally {
-    db.close();
-    if (temporary) rmSync(temporary, { recursive: true, force: true });
+    try {
+      db.close();
+      if (temporary) rmSync(temporary, { recursive: true, force: true });
+    } finally {
+      if (launchLock !== undefined) closeSync(launchLock);
+    }
   }
 }
 
