@@ -72,20 +72,25 @@ it.each(["connection", "pair", "clear"])(
     vi.stubEnv("CONSOLE_KILO_INPUT", input);
     const transport = vi.fn(async () => new Response(null, { status: 200 }));
     vi.stubGlobal("fetch", transport);
-    const options = { baseURL: `${origin}/v1` } as {
-      baseURL: string;
-      fetch?: typeof fetch;
-    };
     const readKey = vi.fn(async () => "synthetic-inference-client");
     const plugin = projectKiloPlugin(readKey);
-    const config = {
-      provider: { [providerId]: { options, models: { "exact-model": {} } } },
-    };
+    const config: { provider?: Record<string, unknown> } = {};
+    const failed = projectKiloPlugin(async () => {
+      throw new Error("Synthetic missing inference input");
+    });
+    await expect((await failed.server()).config(config)).rejects.toThrow(
+      "Synthetic missing inference input",
+    );
+    expect(config.provider?.[providerId]).toBeUndefined();
+    expect(transport).not.toHaveBeenCalled();
     await (await plugin.server()).config(config);
     await (await plugin.server()).config(config);
     expect(readKey).toHaveBeenCalledOnce();
+    const { options } = config.provider![providerId] as {
+      options: { fetch: typeof fetch };
+    };
     const send = () =>
-      options.fetch!(`${origin}/v1/chat/completions`, {
+      options.fetch(`${origin}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "exact-model", stream: true }),
       });
@@ -127,6 +132,23 @@ it("keeps independent stream IDs for a tool call and its continuation, not faile
   failed.buildMetadata();
   mixed.buildMetadata();
   expect(record.mock.calls).toEqual([[id("a")], [id("b")]]);
+});
+
+it("leaves the canonical file intact and removes an exclusively created partial staging write", () => {
+  const root = mkdtempSync(join(tmpdir(), "console-project-staging-"));
+  directories.push(root);
+  const pair = credentialsPath(root);
+  replacePrivateJson(pair, { fixture: "original" });
+  expect(() =>
+    replacePrivateJson(pair, { fixture: "new" }, (fd) => {
+      writeFileSync(fd as number, "synthetic partial key material");
+      throw new Error("synthetic partial write failure");
+    }),
+  ).toThrow("synthetic partial write failure");
+  expect(JSON.parse(readFileSync(pair, "utf8"))).toEqual({
+    fixture: "original",
+  });
+  expect(readdirSync(root)).toEqual(["project-router.json"]);
 });
 
 it("looks up only captured launch IDs with a separate key, and never substitutes recent or mismatched executions", async () => {
@@ -562,6 +584,21 @@ console.log('child waiting', process.pid);
       expect(launch(sibling, root).stderr).toContain(
         "Install native Kilo CLI 7.8.40",
       );
+      const abandonedStage = `${credentialsPath(sibling)}.01234567-abcd-4567-89ab-0123456789ab.tmp`;
+      const unrelated = join(sibling, "unrelated.tmp");
+      writeFileSync(abandonedStage, "synthetic interrupted pair", {
+        mode: 0o600,
+      });
+      writeFileSync(unrelated, "unrelated state", { mode: 0o600 });
+      const clear = spawnSync(process.execPath, [launcher, "clear"], {
+        env: { ...env, CONSOLE_STATE_DIR: sibling },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      expect(clear.status).toBe(0);
+      expect(existsSync(abandonedStage)).toBe(false);
+      expect(existsSync(credentialsPath(sibling))).toBe(false);
+      expect(readFileSync(unrelated, "utf8")).toBe("unrelated state");
     } finally {
       if (childPid) {
         try {

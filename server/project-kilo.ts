@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   openSync,
   readSync,
+  readdirSync,
   realpathSync,
   rmSync,
 } from "node:fs";
@@ -36,6 +37,18 @@ const approvedKilo = "7.8.40";
 const safePath = "/usr/local/bin:/usr/bin:/bin";
 const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
 class LaunchRefused extends Error {}
+
+// Only under the SQLite state-writer lock. Never follow staging symlinks.
+function recoverCredentialStaging(directory: string) {
+  for (const name of readdirSync(directory)) {
+    if (
+      /^project-router\.json\.[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/.test(
+        name,
+      )
+    )
+      rmSync(join(directory, name), { force: true });
+  }
+}
 
 export function nativeKiloExecutable(path: string | undefined) {
   try {
@@ -225,6 +238,7 @@ export async function projectKiloCommand(
     if (operation === "clear") {
       db.exec("BEGIN IMMEDIATE");
       rmSync(credentialsPath(directory), { force: true });
+      recoverCredentialStaging(directory);
       db.exec("COMMIT");
       console.log(
         "Stored project Router keys removed. Revoke them at the Router to stop existing Kilo launches.",
@@ -261,6 +275,7 @@ export async function projectKiloCommand(
         throw new LaunchRefused(
           "Do not reuse the Router inventory observer key.",
         );
+      recoverCredentialStaging(directory);
       replacePrivateJson(credentialsPath(directory), {
         revision: newId(),
         origin: router.origin,
@@ -308,14 +323,6 @@ export async function projectKiloCommand(
       enabled_providers: [providerId],
       model,
       small_model: model,
-      provider: {
-        [providerId]: {
-          npm: "@ai-sdk/openai-compatible",
-          name: "Creatidy Console / Scarcity Router",
-          options: { baseURL: `${keys.origin}/v1` },
-          models: { [profile.model]: { name: profile.model } },
-        },
-      },
       autoupdate: false,
       share: "disabled",
       permission: {

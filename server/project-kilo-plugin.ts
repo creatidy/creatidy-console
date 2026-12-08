@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { closeSync, readSync } from "node:fs";
+import { validateRouterOrigin } from "./router-config.ts";
 import {
   completionId,
   privateFileRevision,
@@ -95,16 +96,14 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         mcp?: unknown;
         agent?: unknown;
         command?: unknown;
-        provider: Record<
-          string,
-          { options: Record<string, unknown>; models: Record<string, unknown> }
-        >;
+        provider?: Record<string, unknown>;
       }) {
         // The pinned CLI also imports legacy workspace settings before its
         // project-config guard. Do not expose migrated agents or commands here.
         config.mcp = {};
         config.agent = {};
         config.command = {};
+        if (config.provider) delete config.provider[providerId];
         const input = process.env.CONSOLE_KILO_INPUT;
         if (!input || !isAbsolute(input))
           throw new Error("Missing local launch");
@@ -115,16 +114,31 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           connection: { path: string; revision: string };
           pair: { path: string; revision: string };
         } | null;
-        if (!settings) throw new Error("Missing local launch");
-        const endpoint = `${settings.origin}/v1/chat/completions`;
-        const { options, models } = config.provider[providerId]!;
+        const bindingsAreCurrent = () =>
+          settings &&
+          [settings.connection, settings.pair].every(
+            (binding) =>
+              binding &&
+              typeof binding.path === "string" &&
+              isAbsolute(binding.path) &&
+              /^[0-9a-f]{64}$/.test(binding.revision) &&
+              privateFileRevision(binding.path) === binding.revision,
+          );
         if (
-          options.baseURL !== `${settings.origin}/v1` ||
-          Object.keys(models).join() !== settings.model
+          !settings ||
+          typeof settings.origin !== "string" ||
+          typeof settings.model !== "string" ||
+          !/^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,255}$/.test(settings.model) ||
+          settings.model.startsWith("sr-pin:") ||
+          typeof settings.receipt !== "string" ||
+          !isAbsolute(settings.receipt) ||
+          !bindingsAreCurrent()
         )
-          throw new Error("Kilo provider does not match the saved launch");
+          throw new Error("Invalid saved Kilo launch");
+        const baseURL = `${validateRouterOrigin(settings.origin)}/v1`;
+        const endpoint = `${baseURL}/chat/completions`;
         const inference = await (inferenceKey ??= readKey());
-        options.fetch = (url: string, init?: RequestInit) => {
+        const guardedFetch = (url: string, init?: RequestInit) => {
           if (
             url !== endpoint ||
             init?.method !== "POST" ||
@@ -135,21 +149,14 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           if (request.model !== settings.model || request.stream !== true)
             throw new Error("Request outside the selected Router model");
           const headers = new Headers(init.headers);
-          if (
-            [settings.connection, settings.pair].some(
-              (binding) =>
-                !binding ||
-                !/^[0-9a-f]{64}$/.test(binding.revision) ||
-                privateFileRevision(binding.path) !== binding.revision,
-            )
-          )
+          if (!bindingsAreCurrent())
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
           headers.set("Authorization", `Bearer ${inference}`);
           return fetch(endpoint, { ...init, headers, redirect: "error" });
         };
-        options.metadataExtractor = completionExtractor((id) => {
+        const metadataExtractor = completionExtractor((id) => {
           try {
             const ids = readCompletionIds(settings.receipt);
             if (!ids.includes(id))
@@ -161,6 +168,14 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             // A superseded or unwritable receipt must not change the model reply.
           }
         });
+        // Kilo can continue after a failed config hook. Publish the only
+        // allowed provider atomically, after both guards are installed.
+        (config.provider ??= {})[providerId] = {
+          npm: "@ai-sdk/openai-compatible",
+          name: "Creatidy Console / Scarcity Router",
+          models: { [settings.model]: { name: settings.model } },
+          options: { baseURL, fetch: guardedFetch, metadataExtractor },
+        };
       },
     }),
   };

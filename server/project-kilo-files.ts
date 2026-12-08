@@ -74,10 +74,20 @@ export function readPrivateJson(path: string): unknown {
   }
 }
 
-export function replacePrivateJson(path: string, value: unknown) {
+export function replacePrivateJson(
+  path: string,
+  value: unknown,
+  write = writeFileSync,
+) {
   const next = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(next, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+  const contents = JSON.stringify(value);
+  const fd = openSync(next, "wx", 0o600);
   try {
+    try {
+      write(fd, contents);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(next, path);
   } finally {
     rmSync(next, { force: true });
