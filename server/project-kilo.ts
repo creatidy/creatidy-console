@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readSync,
   realpathSync,
   rmSync,
 } from "node:fs";
@@ -35,6 +36,35 @@ const approvedKilo = "7.8.40";
 const safePath = "/usr/local/bin:/usr/bin:/bin";
 const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
 class LaunchRefused extends Error {}
+
+export function nativeKiloExecutable(path: string | undefined) {
+  try {
+    if (!path || !isAbsolute(path)) throw new Error();
+    const executable = realpathSync(path);
+    const fd = openSync(
+      executable,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const info = fstatSync(fd);
+      const magic = Buffer.alloc(4);
+      if (
+        !info.isFile() ||
+        (info.mode & 0o111) === 0 ||
+        readSync(fd, magic, 0, magic.length, 0) !== 4 ||
+        !magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+      )
+        throw new Error();
+      return executable;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    throw new LaunchRefused(
+      "Set CONSOLE_KILO_BINARY to the absolute path of the trusted native Kilo 7.8.40 Linux executable, not an npm shim or script.",
+    );
+  }
+}
 
 function acquireLaunchLock(directory: string) {
   const fd = openSync(
@@ -157,7 +187,9 @@ async function readCredentialPair() {
   return { inference, observer };
 }
 
-async function main() {
+export async function projectKiloCommand(
+  resolveExecutable = nativeKiloExecutable,
+) {
   const args = process.argv.slice(2);
   const operation = args[0];
   if (
@@ -268,6 +300,7 @@ async function main() {
       throw new LaunchRefused(
         "Console state and the temporary Kilo home must be outside the project checkout.",
       );
+    const executable = resolveExecutable(process.env.CONSOLE_KILO_BINARY);
     const model = `${providerId}/${profile.model}`;
     const input = join(temporary, "launch.json");
     const config = {
@@ -316,7 +349,7 @@ async function main() {
     };
     let version = "";
     try {
-      version = execFileSync("kilo", ["--version"], {
+      version = execFileSync(executable, ["--version"], {
         env,
         cwd: temporary,
         timeout: 5000,
@@ -329,7 +362,7 @@ async function main() {
     }
     if (version !== approvedKilo)
       throw new LaunchRefused(
-        `Install Kilo CLI ${approvedKilo} on the trusted PATH for this profile.`,
+        `Install native Kilo CLI ${approvedKilo} for this profile.`,
       );
     const id = newId();
     const run = runDirectory(directory, id);
@@ -350,7 +383,6 @@ async function main() {
         throw new LaunchRefused("Project credential state is unavailable.");
       mkdirSync(run, { mode: 0o700 });
       replacePrivateJson(input, {
-        inference: keys.inference,
         origin: keys.origin,
         model: profile.model,
         receipt: join(run, "ids.json"),
@@ -378,11 +410,16 @@ async function main() {
       }
       throw error;
     }
-    const child = spawn("kilo", [workspace, "--model", model], {
+    const child = spawn(executable, [workspace, "--model", model], {
       env,
       cwd: temporary,
-      stdio: ["inherit", "inherit", "inherit", launchLock],
+      stdio: ["inherit", "inherit", "inherit", launchLock, "pipe"],
     });
+    const secret = child.stdio[4] as NodeJS.WritableStream;
+    secret.on("error", () => {
+      /* An exiting child may close the pipe early. */
+    });
+    secret.end(`${keys.inference}\n`);
     const stop = (signal: NodeJS.Signals) => child.kill(signal);
     const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
     for (const signal of signals) process.on(signal, stop);
@@ -411,7 +448,7 @@ async function main() {
 
 if (import.meta.main) {
   try {
-    await main();
+    await projectKiloCommand();
   } catch (error) {
     // Filesystem, SQLite and child process errors can contain private paths.
     console.error(

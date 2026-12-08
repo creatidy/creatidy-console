@@ -15,8 +15,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
-import plugin, {
+import {
   completionExtractor,
+  projectKiloPlugin,
   providerId,
 } from "../server/project-kilo-plugin.ts";
 import {
@@ -62,7 +63,6 @@ it.each(["connection", "pair", "clear"])(
       origin,
       model: "exact-model",
       receipt: join(root, "ids.json"),
-      inference: "synthetic-inference-client",
       connection: {
         path: connection,
         revision: privateFileRevision(connection),
@@ -76,9 +76,14 @@ it.each(["connection", "pair", "clear"])(
       baseURL: string;
       fetch?: typeof fetch;
     };
-    (await plugin.server()).config({
+    const readKey = vi.fn(async () => "synthetic-inference-client");
+    const plugin = projectKiloPlugin(readKey);
+    const config = {
       provider: { [providerId]: { options, models: { "exact-model": {} } } },
-    });
+    };
+    await (await plugin.server()).config(config);
+    await (await plugin.server()).config(config);
+    expect(readKey).toHaveBeenCalledOnce();
     const send = () =>
       options.fetch!(`${origin}/v1/chat/completions`, {
         method: "POST",
@@ -304,6 +309,16 @@ it("protects provisioning and prior launch evidence, and disables telemetry for 
   const launcher = fileURLToPath(
     new URL("../server/project-kilo.ts", import.meta.url),
   );
+  const stub = join(bin, "kilo");
+  // Inject the deterministic single-process fixture at the executable resolver
+  // seam; below, the real CLI entrypoint separately rejects this script.
+  const fixture = join(root, "test-launcher.mjs");
+  writeFileSync(
+    fixture,
+    `import { projectKiloCommand } from ${JSON.stringify(new URL("../server/project-kilo.ts", import.meta.url).href)};
+try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) { console.error(error.message); process.exitCode = 1; }
+`,
+  );
   const origin = "http://127.0.0.1:9321";
   const env = {
     PATH: `${bin}:/usr/bin:/bin`,
@@ -327,7 +342,7 @@ it("protects provisioning and prior launch evidence, and disables telemetry for 
     { mode: 0o700 },
   );
   const launch = (state: string, temp: string, telemetry?: string) =>
-    spawnSync(process.execPath, [launcher, "launch", workspace], {
+    spawnSync(process.execPath, [fixture, "launch", workspace], {
       env: {
         ...env,
         CONSOLE_STATE_DIR: state,
@@ -393,7 +408,22 @@ it("protects provisioning and prior launch evidence, and disables telemetry for 
   );
   expect(existsSync(touched)).toBe(false);
   expect(configure(sibling).status).toBe(0);
-  expect(launch(sibling, root).stderr).toContain("Install Kilo CLI 7.8.40");
+  const shim = spawnSync(process.execPath, [launcher, "launch", workspace], {
+    env: {
+      ...env,
+      CONSOLE_STATE_DIR: sibling,
+      TMPDIR: root,
+      CONSOLE_KILO_BINARY: stub,
+    },
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  expect(shim.status).toBe(1);
+  expect(shim.stderr).toContain("not an npm shim or script");
+  expect(existsSync(touched)).toBe(false);
+  expect(launch(sibling, root).stderr).toContain(
+    "Install native Kilo CLI 7.8.40",
+  );
   expect(existsSync(touched)).toBe(true);
 
   const original = "d".repeat(32);
@@ -458,7 +488,13 @@ it("protects provisioning and prior launch evidence, and disables telemetry for 
       `#!${process.execPath}
 const fs = require('node:fs');
 if (process.argv[2] === '--version') { console.log('7.8.40'); process.exit(0); }
-const file = JSON.parse(fs.readFileSync(process.env.CONSOLE_KILO_INPUT, 'utf8')).receipt;
+const manifest = process.env.CONSOLE_KILO_INPUT;
+const contents = fs.readFileSync(manifest, 'utf8');
+const file = JSON.parse(contents).receipt;
+const expected = 'synthetic-inference-client';
+const bytes = Buffer.alloc(128);
+const count = fs.readSync(4, bytes, 0, bytes.length, null);
+if (bytes.toString('utf8', 0, count) !== expected + '\\n' || contents.includes(expected) || process.argv.join().includes(expected) || JSON.stringify(process.env).includes(expected)) process.exit(9);
 const timeout = setTimeout(() => process.exit(8), 8000);
 process.once('SIGUSR2', () => {
   clearTimeout(timeout);
@@ -469,7 +505,7 @@ console.log('child waiting', process.pid);
 `,
       { mode: 0o700 },
     );
-    const active = spawn(process.execPath, [launcher, "launch", workspace], {
+    const active = spawn(process.execPath, [fixture, "launch", workspace], {
       env: { ...env, CONSOLE_STATE_DIR: sibling, TMPDIR: root },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -501,6 +537,14 @@ console.log('child waiting', process.pid);
       );
       expect(readProjectLaunch(db, true)).toEqual(pending);
       expect(existsSync(pendingRun)).toBe(true);
+      const homes = readdirSync(root).filter((name) =>
+        name.startsWith("console-kilo-"),
+      );
+      expect(homes).toHaveLength(1);
+      const abandonedInput = join(root, homes[0]!, "launch.json");
+      expect(readFileSync(abandonedInput, "utf8")).not.toContain(
+        "synthetic-inference-client",
+      );
       process.kill(childPid, "SIGUSR2");
       await closed;
       childPid = undefined;
@@ -509,6 +553,15 @@ console.log('child waiting', process.pid);
       expect(
         JSON.parse(readFileSync(join(pendingRun, "ids.json"), "utf8")),
       ).toEqual([id("f")]);
+      expect(readFileSync(abandonedInput, "utf8")).not.toContain(
+        "synthetic-inference-client",
+      );
+      writeFileSync(stub, '#!/bin/sh\nprintf "test-stub\\n"\n', {
+        mode: 0o700,
+      });
+      expect(launch(sibling, root).stderr).toContain(
+        "Install native Kilo CLI 7.8.40",
+      );
     } finally {
       if (childPid) {
         try {

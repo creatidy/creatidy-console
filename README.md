@@ -95,13 +95,14 @@ copied.
 
 ## Launch a Saved Development Project
 
-Use a trusted Linux or WSL2 checkout with Kilo CLI 7.8.40 on `PATH` and
-util-linux `flock`. Only one launch can be active per Console state directory.
-Set up the local Console owner, configure the loopback Router observer in
-Console, and save the repository and exact logical Router model under
-**Development project**. The checkout must already exist and have the selected
-repository as its Forgejo `origin`. No Forgejo token or cloning is required for
-launch.
+Use a trusted Linux or WSL2 checkout with the native Kilo CLI 7.8.40 executable
+and util-linux `flock`. Set `CONSOLE_KILO_BINARY` to the absolute path of the
+native `kilo` binary from the trusted release or platform package, not its npm
+shim. Only one launch can be active per Console state directory. Set up the
+local Console owner, configure the loopback Router observer in Console, and save
+the repository and exact logical Router model under **Development project**. The
+checkout must already exist and have the selected repository as its Forgejo
+`origin`. No Forgejo token or cloning is required for launch.
 
 At the Router, issue a dedicated inference client with
 `authorization.inference_only: true` and a restriction to the intended model or

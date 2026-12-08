@@ -42,9 +42,12 @@ change global Kilo configuration or attach to a daemon. The Router remains
 responsible for model availability, admission and enforcing the inference-only
 client grant.
 
-The supported version is
-[Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40).
-The local provider plugin uses its documented
+The supported version is the direct Linux executable of
+[Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
+not the npm shim. The launcher passes the inference key over a bounded anonymous
+descriptor, not in command arguments, process environment or launch files.
+Abrupt process termination can leave temporary session data, but the launch
+manifest stores no credentials. The local provider plugin uses its documented
 [configuration hook](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
 and the bundled
 [OpenAI-compatible stream metadata extractor](https://github.com/vercel/ai/blob/%40ai-sdk%2Fopenai-compatible%402.0.54/packages/openai-compatible/src/chat/openai-compatible-metadata-extractor.ts).
