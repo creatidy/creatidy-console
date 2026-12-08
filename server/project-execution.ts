@@ -1,5 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { readCompletionIds, readPrivateJson } from "./project-kilo-files.ts";
@@ -68,10 +69,13 @@ export type ProjectLaunch = {
   credentials: string;
 };
 
-export function readProjectLaunch(db: DatabaseSync): ProjectLaunch | null {
+export function readProjectLaunch(
+  db: DatabaseSync,
+  pending = false,
+): ProjectLaunch | null {
   const row = db
-    .prepare("SELECT value FROM settings WHERE name = 'project_launch_v1'")
-    .get();
+    .prepare("SELECT value FROM settings WHERE name = ?")
+    .get(pending ? "project_launch_pending_v1" : "project_launch_v1");
   if (!row) return null;
   const record = JSON.parse(String(row.value)) as ProjectLaunch | null;
   if (
@@ -82,6 +86,54 @@ export function readProjectLaunch(db: DatabaseSync): ProjectLaunch | null {
   )
     throw new Error("Invalid project launch");
   return record;
+}
+
+export function stageProjectLaunch(db: DatabaseSync, record: ProjectLaunch) {
+  db.prepare(
+    "INSERT INTO settings (name, value) VALUES ('project_launch_pending_v1', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+  ).run(JSON.stringify(record));
+}
+
+// Reconcile only the newest staged attempt. Process startup is not evidence
+// that the Kilo profile produced a Router response.
+export function settleProjectLaunch(
+  directory: string,
+  db: DatabaseSync,
+  ended?: string,
+) {
+  if (!readProjectLaunch(db, true)) return;
+  let remove: string | undefined;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const pending = readProjectLaunch(db, true);
+    if (pending && (!ended || pending.id === ended)) {
+      const current =
+        readProjectProfile(db)?.revision === pending.profile &&
+        readProjectCredentials(directory)?.revision === pending.credentials;
+      const captured =
+        current &&
+        readCompletionIds(join(runDirectory(directory, pending.id), "ids.json"))
+          .length > 0;
+      if (captured) {
+        remove = readProjectLaunch(db)?.id;
+        db.prepare(
+          "INSERT INTO settings (name, value) VALUES ('project_launch_v1', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        ).run(JSON.stringify(pending));
+      } else if (ended) {
+        remove = pending.id;
+      }
+      if (captured || ended)
+        db.exec(
+          "DELETE FROM settings WHERE name = 'project_launch_pending_v1'",
+        );
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+  if (remove)
+    rmSync(runDirectory(directory, remove), { recursive: true, force: true });
 }
 
 type Target = {
@@ -193,6 +245,7 @@ export async function inspectProjectExecution(
   if (!profile) return { status: "no_profile" };
   const keys = readProjectCredentials(directory);
   if (!keys) return { status: "no_credentials" };
+  settleProjectLaunch(directory, db);
   const launch = readProjectLaunch(db);
   if (
     launch?.profile !== profile.revision ||
@@ -203,6 +256,7 @@ export async function inspectProjectExecution(
     join(runDirectory(directory, launch.id), "ids.json"),
   );
   const requests = await Promise.all(ids.map((id) => observe(keys, id)));
+  settleProjectLaunch(directory, db);
   if (
     readProjectProfile(db)?.revision !== profile.revision ||
     readProjectLaunch(db)?.id !== launch.id ||

@@ -129,12 +129,14 @@ npm run kilo:project -- launch /path/to/checkout
 In **Development project**, select **Check latest launch** to see the selected
 model and Router-confirmed target for each captured request, including tool
 continuations. No request or decision ID is entered. Each check produces a dated
-snapshot of the newest launch at check time; later changes require a new check.
-The launch uses Kilo's normal terminal interface with an isolated profile and
-local provider plugin, no other provider and no project MCP; it is not an OS
-sandbox. This profile permits prompted read/search tools, not shell or editor
-tools. Managed Kilo config and legacy workspace MCP configuration are refused.
-Use `npm run kilo:project -- clear` to remove the locally stored pair. A cleared
-or replaced connection or key pair blocks new requests in open Console-launched
+snapshot of the newest launch with captured responses at check time; later
+changes require a new check. A startup attempt without a response does not
+replace earlier evidence. The launch uses Kilo's normal terminal interface with
+an isolated profile and local provider plugin, no other provider and no project
+MCP; it is not an OS sandbox. This profile permits prompted read/search tools,
+not shell or editor tools. Telemetry and sharing are disabled. Managed Kilo
+config and legacy workspace MCP configuration are refused. Use
+`npm run kilo:project -- clear` to remove the locally stored pair. A cleared or
+replaced connection or key pair blocks new requests in open Console-launched
 Kilo sessions. This does not cancel requests already sent or revoke Router
 grants. Revoke both grants at Router when no longer needed.

@@ -315,7 +315,7 @@ const executionNotices = {
   no_credentials:
     "Configure the dedicated inference and execution observer keys for the current Router, then launch Kilo again.",
   no_launch:
-    "No Kilo launch matches the current saved profile and Router keys.",
+    "No Kilo launch with captured Router responses matches the current profile and keys.",
   changed:
     "The project launch or connection changed during the check. Check again.",
   unverified:
@@ -344,7 +344,9 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
       !request.signal.aborted && document.visibilityState === "visible";
     setBusy(true);
     setResult(null);
-    setNotice("Checking the latest Kilo launch.");
+    setNotice(
+      "Checking the latest Kilo launch with captured Router responses.",
+    );
     try {
       const response = await fetch("/api/project-execution", {
         method: "POST",

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   symlinkSync,
@@ -25,7 +26,10 @@ import {
 import {
   credentialsPath,
   inspectProjectExecution,
+  readProjectLaunch,
   runDirectory,
+  settleProjectLaunch,
+  stageProjectLaunch,
 } from "../server/project-execution.ts";
 import {
   clearRouterConfig,
@@ -285,7 +289,7 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
   }
 });
 
-it("refuses credential directories under the real checkout and does not revive keys after a same-origin replacement", () => {
+it("protects provisioning and prior launch evidence, and disables telemetry for every child", () => {
   const root = mkdtempSync(join(tmpdir(), "console-project-launch-"));
   directories.push(root);
   const workspace = join(root, "checkout");
@@ -322,9 +326,14 @@ it("refuses credential directories under the real checkout and does not revive k
     '#!/bin/sh\n/usr/bin/touch "' + touched + '"\nprintf "test-stub\\n"\n',
     { mode: 0o700 },
   );
-  const launch = (state: string, temp: string) =>
+  const launch = (state: string, temp: string, telemetry?: string) =>
     spawnSync(process.execPath, [launcher, "launch", workspace], {
-      env: { ...env, CONSOLE_STATE_DIR: state, TMPDIR: temp },
+      env: {
+        ...env,
+        CONSOLE_STATE_DIR: state,
+        TMPDIR: temp,
+        ...(telemetry ? { KILO_TELEMETRY_LEVEL: telemetry } : {}),
+      },
       encoding: "utf8",
       timeout: 5000,
     });
@@ -386,4 +395,62 @@ it("refuses credential directories under the real checkout and does not revive k
   expect(configure(sibling).status).toBe(0);
   expect(launch(sibling, root).stderr).toContain("Install Kilo CLI 7.8.40");
   expect(existsSync(touched)).toBe(true);
+
+  const original = "d".repeat(32);
+  const { db } = openState(sibling);
+  try {
+    const pair = JSON.parse(readFileSync(credentialsPath(sibling), "utf8"));
+    const record = {
+      id: original,
+      profile: "a".repeat(32),
+      credentials: pair.revision,
+    };
+    const old = runDirectory(sibling, original);
+    mkdirSync(old, { mode: 0o700 });
+    const receipt = join(old, "ids.json");
+    replacePrivateJson(receipt, [id("d")]);
+    stageProjectLaunch(db, record);
+    settleProjectLaunch(sibling, db);
+    expect(readProjectLaunch(db)).toEqual(record);
+    expect(readProjectLaunch(db, true)).toBeNull();
+    writeFileSync(
+      join(bin, "kilo"),
+      [
+        "#!/bin/sh",
+        'test "$KILO_TELEMETRY_LEVEL" = off || exit 9',
+        'if test "$1" = --version; then printf "7.8.40\\n"; exit 0; fi',
+        'printf "synthetic interactive startup failure\\n" >&2',
+        "exit 7",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    for (const ambient of [undefined, "all"]) {
+      const failed = launch(sibling, root, ambient);
+      expect(failed.status).toBe(7);
+      expect(failed.stderr).toContain("synthetic interactive startup failure");
+      expect(failed.stderr).toContain(
+        "The local Kilo process exited unsuccessfully",
+      );
+      expect(readProjectLaunch(db)).toEqual(record);
+      expect(readProjectLaunch(db, true)).toBeNull();
+      expect(JSON.parse(readFileSync(receipt, "utf8"))).toEqual([id("d")]);
+      expect(
+        readdirSync(sibling).filter((name) => name.startsWith("project-run-")),
+      ).toEqual([`project-run-${original}`]);
+    }
+    const newId = "e".repeat(32);
+    stageProjectLaunch(db, { ...record, id: newId });
+    settleProjectLaunch(sibling, db, "f".repeat(32));
+    expect(readProjectLaunch(db, true)?.id).toBe(newId);
+    expect(readProjectLaunch(db)).toEqual(record);
+    const next = runDirectory(sibling, newId);
+    mkdirSync(next, { mode: 0o700 });
+    replacePrivateJson(join(next, "ids.json"), [id("e")]);
+    settleProjectLaunch(sibling, db);
+    expect(readProjectLaunch(db)?.id).toBe(newId);
+    expect(readProjectLaunch(db, true)).toBeNull();
+    expect(existsSync(old)).toBe(false);
+  } finally {
+    db.close();
+  }
 });

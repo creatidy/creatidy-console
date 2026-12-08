@@ -60,13 +60,14 @@ observer granted access to that inference client, calling the Router-owned
 [`POST /observer/v1/execution`](https://forgejo.creatidy.com/Creatidy/scarcity-router/src/commit/a7e6369e0e41140857ce71a10f287d91fb42a28c/docs/control-surface.md#L219-L246)
 for the captured IDs. The browser never supplies a request ID or a Router key.
 The response is displayed as a dated snapshot, not a live view. The newest
-launch supersedes earlier launches; a changed profile, saved Router connection
-generation or key pair invalidates the association. Clearing or replacing a
-connection requires reconfiguring the project keys even if the replacement has
-the same origin. An unmatched or expired ID is unverified. The selected model is
-intent; the executed target is the Router's historical dispatch observation, not
-current availability, independent model attestation, Kernel outcome, or MI
-advice.
+launch supersedes earlier evidence when it captures its first ID; a failed
+startup does not replace a prior snapshot. A changed profile, saved Router
+connection generation or key pair invalidates the association. Clearing or
+replacing a connection requires reconfiguring the project keys even if the
+replacement has the same origin. An unmatched or expired ID is unverified. The
+selected model is intent; the executed target is the Router's historical
+dispatch observation, not current availability, independent model attestation,
+Kernel outcome, or MI advice.
 
 Before each new model request, an open Kilo launch checks the saved connection
 and credential-file revisions without reading the observer key. A change or

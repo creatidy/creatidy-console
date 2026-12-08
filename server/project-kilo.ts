@@ -22,6 +22,8 @@ import {
   readProjectCredentials,
   readProjectLaunch,
   runDirectory,
+  settleProjectLaunch,
+  stageProjectLaunch,
 } from "./project-execution.ts";
 
 const newId = () => randomBytes(16).toString("hex");
@@ -260,6 +262,7 @@ async function main() {
       KILO_DISABLE_MODELS_FETCH: "1",
       KILO_DISABLE_PROJECT_CONFIG: "1",
       KILO_DISABLE_AUTOUPDATE: "1",
+      KILO_TELEMETRY_LEVEL: "off",
       CONSOLE_KILO_INPUT: input,
       KILO_CONFIG_CONTENT: JSON.stringify(config),
     };
@@ -282,6 +285,7 @@ async function main() {
       );
     const id = newId();
     const run = runDirectory(directory, id);
+    settleProjectLaunch(directory, db);
     db.exec("BEGIN IMMEDIATE");
     try {
       if (
@@ -291,7 +295,7 @@ async function main() {
         throw new LaunchRefused(
           "Project configuration changed. Run the launcher again.",
         );
-      const previous = readProjectLaunch(db);
+      const previous = readProjectLaunch(db, true);
       const pairPath = credentialsPath(directory);
       const pairRevision = privateFileRevision(pairPath);
       if (!pairRevision)
@@ -308,15 +312,11 @@ async function main() {
         },
         pair: { path: pairPath, revision: pairRevision },
       });
-      db.prepare(
-        "INSERT INTO settings (name, value) VALUES ('project_launch_v1', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-      ).run(
-        JSON.stringify({
-          id,
-          profile: profile.revision,
-          credentials: keys.revision,
-        }),
-      );
+      stageProjectLaunch(db, {
+        id,
+        profile: profile.revision,
+        credentials: keys.revision,
+      });
       db.exec("COMMIT");
       if (previous)
         rmSync(runDirectory(directory, previous.id), {
@@ -345,8 +345,11 @@ async function main() {
           resolveChild(code ?? (signal === "SIGINT" ? 130 : 1)),
         );
       });
+      if (process.exitCode !== 0 && process.exitCode !== 130)
+        console.error("The local Kilo process exited unsuccessfully.");
     } finally {
       for (const signal of signals) process.off(signal, stop);
+      settleProjectLaunch(directory, db, id);
     }
   } finally {
     db.close();
