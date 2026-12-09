@@ -12,17 +12,24 @@ import {
 import type { RequestKind } from "./project-kilo-files.ts";
 
 export const providerId = "console-sr";
+export const validReasoningEffort = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
 const localPurpose = "x-console-kilo-purpose";
 
 async function requireLogicalModel(
   baseURL: string,
   model: string,
   inference: string,
+  effort: string | undefined,
   signal?: AbortSignal | null,
 ) {
   const limit = 1024 * 1024;
   let matches: {
-    x_scarcity_router?: { kind?: unknown; logical_model_shadowed?: unknown };
+    x_scarcity_router?: {
+      kind?: unknown;
+      logical_model_shadowed?: unknown;
+      reasoning_efforts?: unknown;
+    };
   }[];
   try {
     const deadline = AbortSignal.timeout(3500);
@@ -69,6 +76,27 @@ async function requireLogicalModel(
     throw new Error(
       "Router did not list the selected ID as a logical model. Select a non-alias model in Console and relaunch Kilo.",
     );
+  const efforts = matches[0].x_scarcity_router.reasoning_efforts;
+  if (
+    !Array.isArray(efforts) ||
+    efforts.length > 16 ||
+    !efforts.every(validReasoningEffort)
+  )
+    throw new Error(
+      "Router did not report valid reasoning effort options for the selected model.",
+    );
+  // Discovery omits null efforts, so even one advertised value is not proof
+  // that omission is unambiguous. Never select one on the operator's behalf.
+  if (
+    (effort === undefined && efforts.length) ||
+    (effort !== undefined && !efforts.includes(effort))
+  ) {
+    throw new Error(
+      efforts.length
+        ? `Relaunch Kilo with --reasoning-effort and one of the values advertised by Router: ${efforts.join(", ")}.`
+        : "Router advertises no reasoning effort for this model. Relaunch Kilo without --reasoning-effort.",
+    );
+  }
 }
 
 type Invocation = {
@@ -255,6 +283,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         const settings = readPrivateJson(input) as {
           origin: string;
           model: string;
+          reasoningEffort?: string;
           receipt: string;
           connection: { path: string; revision: string };
           pair: { path: string; revision: string };
@@ -275,6 +304,8 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           typeof settings.model !== "string" ||
           !/^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,255}$/.test(settings.model) ||
           settings.model.startsWith("sr-pin:") ||
+          (settings.reasoningEffort !== undefined &&
+            !validReasoningEffort(settings.reasoningEffort)) ||
           typeof settings.receipt !== "string" ||
           !isAbsolute(settings.receipt) ||
           !bindingsAreCurrent()
@@ -293,6 +324,13 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           const request = JSON.parse(init.body);
           if (request.model !== settings.model || request.stream !== true)
             throw new Error("Request outside the selected Router model");
+          if (
+            request.reasoning_effort !== undefined &&
+            request.reasoning_effort !== settings.reasoningEffort
+          )
+            throw new Error(
+              "Request does not match the explicitly selected reasoning effort.",
+            );
           const headers = new Headers(init.headers);
           const interactive = headers.get(localPurpose) === "interactive";
           headers.delete(localPurpose);
@@ -304,6 +342,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             baseURL,
             settings.model,
             inference,
+            settings.reasoningEffort,
             init.signal,
           );
           if (!bindingsAreCurrent())
@@ -311,8 +350,18 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
           headers.set("Authorization", `Bearer ${inference}`);
+          if (settings.reasoningEffort !== undefined)
+            headers.delete("content-length");
           const response = await fetch(endpoint, {
             ...init,
+            ...(settings.reasoningEffort === undefined
+              ? {}
+              : {
+                  body: JSON.stringify({
+                    ...request,
+                    reasoning_effort: settings.reasoningEffort,
+                  }),
+                }),
             headers,
             redirect: "error",
           });

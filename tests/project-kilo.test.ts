@@ -44,7 +44,7 @@ const entry = (
   requestId: string,
   kind: "interactive" | "tool_continuation" = "interactive",
 ) => ({ id: requestId, kind });
-const discovery = (shadowed = false) =>
+const discovery = (shadowed = false, efforts: unknown = []) =>
   Response.json({
     object: "list",
     data: [
@@ -53,7 +53,11 @@ const discovery = (shadowed = false) =>
         object: "model",
         x_scarcity_router: shadowed
           ? { kind: "routing_alias", logical_model_shadowed: true }
-          : { kind: "logical_model", schema_version: 2 },
+          : {
+              kind: "logical_model",
+              schema_version: 2,
+              reasoning_efforts: efforts,
+            },
       },
     ],
   });
@@ -160,7 +164,7 @@ it("keeps independent stream IDs for a tool call and its continuation, not faile
   expect(record.mock.calls).toEqual([[id("a")], [id("b")]]);
 });
 
-it("keeps interactive wire receipts separate from title requests and preserves an explicit model limit", async () => {
+it("keeps interactive wire receipts separate from titles and checks explicit Router effort on every completion", async () => {
   const root = mkdtempSync(join(tmpdir(), "console-project-attribution-"));
   directories.push(root);
   const origin = "http://127.0.0.1:9321";
@@ -170,13 +174,14 @@ it("keeps interactive wire receipts separate from title requests and preserves a
   const receipt = join(root, "ids.json");
   writeRouterConfig(root, origin, "synthetic-inventory-observer");
   replacePrivateJson(pair, {});
-  replacePrivateJson(input, {
+  const manifest = {
     origin,
     model: "exact-model",
     receipt,
     connection: { path: connection, revision: privateFileRevision(connection) },
     pair: { path: pair, revision: privateFileRevision(pair) },
-  });
+  };
+  replacePrivateJson(input, manifest);
   vi.stubEnv("CONSOLE_KILO_INPUT", input);
   const invocation = {
     agent: "build",
@@ -198,11 +203,10 @@ it("keeps interactive wire receipts separate from title requests and preserves a
   expect(explicit.maxOutputTokens).toBe(32000);
   const config: { provider?: Record<string, unknown> } = {};
   await hook.config(config);
-  const { options } = config.provider![providerId] as {
-    options: { fetch: typeof fetch };
-  };
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const requests: Record<string, unknown>[] = [];
   let shadowed = true;
+  let efforts: unknown = ["medium", "high"];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
@@ -215,8 +219,9 @@ it("keeps interactive wire receipts separate from title requests and preserves a
         expect(new Headers(init.headers).get("authorization")).toBe(
           "Bearer synthetic-inference-client",
         );
-        return discovery(shadowed);
+        return discovery(shadowed, efforts);
       }
+      requests.push(JSON.parse(String(init.body)));
       return new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
@@ -236,8 +241,11 @@ it("keeps interactive wire receipts separate from title requests and preserves a
     { ...invocation, agent: "title", sessionID: "title-synthetic-session" },
     title,
   );
-  const send = async (headers: HeadersInit, role: string) =>
-    options.fetch(`${origin}/v1/chat/completions`, {
+  const send = async (headers: HeadersInit, role: string) => {
+    const { options } = config.provider![providerId] as {
+      options: { fetch: typeof fetch };
+    };
+    return options.fetch(`${origin}/v1/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -249,14 +257,36 @@ it("keeps interactive wire receipts separate from title requests and preserves a
         ],
       }),
     });
+  };
   await expect(send(user.headers, "user")).rejects.toThrow(
     "Select a non-alias model",
   );
   expect(streams).toHaveLength(0);
   shadowed = false;
+  await expect(send(user.headers, "user")).rejects.toThrow("medium, high");
+  replacePrivateJson(input, { ...manifest, reasoningEffort: "low" });
+  await hook.config(config);
+  await expect(send(user.headers, "user")).rejects.toThrow("medium, high");
+  expect(streams).toHaveLength(0);
+  replacePrivateJson(input, { ...manifest, reasoningEffort: "high" });
+  await hook.config(config);
+  efforts = "high";
+  await expect(send(user.headers, "user")).rejects.toThrow(
+    "valid reasoning effort options",
+  );
+  efforts = ["medium", "high"];
   const interactive = (await send(user.headers, "user")).text();
   const ancillary = (await send(title.headers, "user")).text();
   const continued = (await send(user.headers, "tool")).text();
+  expect(requests.map((request) => request.reasoning_effort)).toEqual([
+    "high",
+    "high",
+    "high",
+  ]);
+  efforts = ["medium"];
+  await expect(send(user.headers, "tool")).rejects.toThrow(
+    "values advertised by Router: medium",
+  );
   shadowed = true;
   await expect(send(user.headers, "tool")).rejects.toThrow(
     "Select a non-alias model",

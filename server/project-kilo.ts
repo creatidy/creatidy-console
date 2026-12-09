@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -12,9 +12,11 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { openState } from "./state.ts";
 import { readProjectProfile } from "./project-profile.ts";
 import { readRouterConfig, validObserverCredential } from "./router-config.ts";
@@ -22,7 +24,7 @@ import {
   privateFileRevision,
   replacePrivateJson,
 } from "./project-kilo-files.ts";
-import { providerId } from "./project-kilo-plugin.ts";
+import { providerId, validReasoningEffort } from "./project-kilo-plugin.ts";
 import {
   credentialsPath,
   readProjectCredentials,
@@ -136,32 +138,91 @@ function exists(path: string) {
   }
 }
 
-function checkoutIdentity(workspace: string, repository: string) {
+const execFileAsync = promisify(execFile);
+
+export async function readCheckoutGit(workspace: string, args: string[]) {
+  const { stdout } = await execFileAsync("git", args, {
+    cwd: workspace,
+    env: {
+      ...localEnv,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    },
+    encoding: "utf8",
+    timeout: 2500,
+    maxBuffer: 4096,
+  });
+  return stdout.replace(/\n$/, "");
+}
+
+function pathIdentity(path: string) {
+  try {
+    const info = lstatSync(path, { bigint: true });
+    const target = info.isSymbolicLink()
+      ? statSync(path, { bigint: true })
+      : info;
+    const key = `${info.dev}:${info.ino}:${target.dev}:${target.ino}`;
+    return target.isDirectory() ? key : `${key}:${target.ctimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function checkoutIdentity(
+  workspace: string,
+  repository: string,
+  readGit: typeof readCheckoutGit,
+) {
   try {
     if (realpathSync(workspace) !== workspace) return null;
-    const root = lstatSync(workspace, { bigint: true });
-    if (!root.isDirectory()) return null;
-    const git = (...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: workspace,
-        env: {
-          ...localEnv,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-        },
-        encoding: "utf8",
-        timeout: 2500,
-        maxBuffer: 4096,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).replace(/\n$/, "");
-    if (git("rev-parse", "--show-toplevel") !== workspace) return null;
-    const origin = git(
+    const gitEntry = join(workspace, ".git");
+    const root = pathIdentity(workspace);
+    const dotGit = pathIdentity(gitEntry);
+    if (!root || !dotGit) return null;
+    const resolvePaths = [
+      "rev-parse",
+      "--path-format=absolute",
+      "--show-toplevel",
+      "--absolute-git-dir",
+      "--git-path",
       "config",
-      "--local",
+    ];
+    const resolved = await readGit(workspace, resolvePaths);
+    const paths = resolved.split("\n");
+    const [top, gitDir, config] = paths;
+    if (
+      paths.length !== 3 ||
+      top !== workspace ||
+      !gitDir ||
+      !isAbsolute(gitDir) ||
+      !config ||
+      !isAbsolute(config)
+    )
+      return null;
+    // Track Git's local configuration and linked worktree indirection, not
+    // working-tree contents. The same stat-only check also runs under SQLite.
+    const inputs = [
+      workspace,
+      gitEntry,
+      gitDir,
+      join(gitDir, "commondir"),
+      config,
+    ];
+    const stamp = inputs.map(pathIdentity);
+    if (stamp[0] !== root || stamp[1] !== dotGit || !stamp[2] || !stamp[4])
+      return null;
+    const current = () =>
+      realpathSync(workspace) === workspace &&
+      inputs.every((path, i) => pathIdentity(path) === stamp[i]);
+    const origin = await readGit(workspace, [
+      "config",
+      "--file",
+      config,
       "--no-includes",
       "--get-all",
       "remote.origin.url",
-    );
+    ]);
     if (
       ![
         `https://forgejo.creatidy.com/${repository}`,
@@ -170,9 +231,9 @@ function checkoutIdentity(workspace: string, repository: string) {
       ].includes(origin)
     )
       return null;
-    const current = lstatSync(workspace, { bigint: true });
-    if (current.dev !== root.dev || current.ino !== root.ino) return null;
-    return `${root.dev}:${root.ino}:${origin}`;
+    if ((await readGit(workspace, resolvePaths)) !== resolved || !current())
+      return null;
+    return { identity: `${root}:${origin}`, current };
   } catch {
     return null;
   }
@@ -211,19 +272,25 @@ async function readCredentialPair() {
 
 export async function projectKiloCommand(
   resolveExecutable = nativeKiloExecutable,
+  readGit = readCheckoutGit,
 ) {
   const args = process.argv.slice(2);
   const operation = args[0];
+  const reasoningEffort = args.length === 4 ? args[3] : undefined;
   if (
     process.platform !== "linux" ||
     !(
       (args.length === 1 && operation === "clear") ||
       (args.length === 2 &&
-        (operation === "configure" || operation === "launch"))
+        (operation === "configure" || operation === "launch")) ||
+      (args.length === 4 &&
+        operation === "launch" &&
+        args[2] === "--reasoning-effort" &&
+        validReasoningEffort(reasoningEffort))
     )
   )
     throw new LaunchRefused(
-      "Use npm run kilo:project -- configure /path/to/checkout, launch /path/to/checkout, or clear, on Linux or WSL2.",
+      "Use npm run kilo:project -- configure /path/to/checkout, launch /path/to/checkout [--reasoning-effort VALUE], or clear, on Linux or WSL2.",
     );
   const statePath = resolve(
     process.env.CONSOLE_STATE_DIR ??
@@ -260,7 +327,8 @@ export async function projectKiloCommand(
         "Save a development project in Console before configuring or launching Kilo.",
       );
     const checkout =
-      workspace && checkoutIdentity(workspace, profile.repository);
+      workspace &&
+      (await checkoutIdentity(workspace, profile.repository, readGit));
     if (!workspace || !checkout)
       throw new LaunchRefused(
         "Use the root of a local checkout whose origin matches the saved Forgejo repository.",
@@ -268,10 +336,16 @@ export async function projectKiloCommand(
 
     if (operation === "configure") {
       const keys = await readCredentialPair();
+      const verified = await checkoutIdentity(
+        workspace,
+        profile.repository,
+        readGit,
+      );
       db.exec("BEGIN IMMEDIATE");
       if (
         readProjectProfile(db)?.revision !== profile.revision ||
-        checkoutIdentity(workspace, profile.repository) !== checkout ||
+        verified?.identity !== checkout.identity ||
+        !verified.current() ||
         insideCheckout(workspace, directory)
       )
         throw new LaunchRefused(
@@ -385,6 +459,11 @@ export async function projectKiloCommand(
     const id = newId();
     const run = runDirectory(directory, id);
     settleProjectLaunch(directory, db);
+    const verified = await checkoutIdentity(
+      workspace,
+      profile.repository,
+      readGit,
+    );
     db.exec("BEGIN IMMEDIATE");
     try {
       if (
@@ -394,7 +473,12 @@ export async function projectKiloCommand(
         throw new LaunchRefused(
           "Project configuration changed. Run the launcher again.",
         );
-      if (checkoutIdentity(workspace, profile.repository) !== checkout)
+      if (
+        verified?.identity !== checkout.identity ||
+        !verified.current() ||
+        insideCheckout(workspace, directory) ||
+        insideCheckout(workspace, temporary)
+      )
         throw new LaunchRefused(
           "The project checkout changed during Kilo startup. Verify its Git origin and launch again.",
         );
@@ -407,6 +491,7 @@ export async function projectKiloCommand(
       replacePrivateJson(input, {
         origin: keys.origin,
         model: profile.model,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         receipt: join(run, "ids.json"),
         connection: {
           path: join(directory, "router.json"),

@@ -13,11 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpRequest } from "node:http";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../server/app.ts";
 import { openState } from "../server/state.ts";
+import { writeRouterConfig } from "../server/router-config.ts";
 import { prepareLocalOwnerCommand } from "../server/kernel-owner-v1.ts";
 import type { Session } from "fastify";
 
@@ -84,6 +85,135 @@ afterEach(() => {
 });
 
 describe("authenticated application", () => {
+  it("keeps passive owner checks valid during stalled Git validation for Kilo configure and launch", async () => {
+    const { app, dir } = await fixture();
+    const workspace = mkdtempSync(join(tmpdir(), "console-project-checkout-"));
+    directories.push(workspace);
+    const env = {
+      PATH: "/usr/bin:/bin",
+      HOME: dir,
+      TMPDIR: dir,
+      CONSOLE_STATE_DIR: dir,
+    };
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: workspace, env });
+    git("init", "-q");
+    git(
+      "remote",
+      "add",
+      "origin",
+      "https://forgejo.creatidy.com/example/project.git",
+    );
+    writeRouterConfig(
+      dir,
+      "http://127.0.0.1:9321",
+      "synthetic-inventory-observer",
+    );
+    const stub = join(dir, "kilo-stub");
+    writeFileSync(
+      stub,
+      '#!/bin/sh\nif test "$1" = --version; then printf "7.8.40\\n"; fi\n',
+      { mode: 0o700 },
+    );
+    const command = join(dir, "launcher-fixture.mjs");
+    writeFileSync(
+      command,
+      `import { projectKiloCommand, readCheckoutGit } from ${JSON.stringify(new URL("../server/project-kilo.ts", import.meta.url).href)};
+let reads = 0;
+try {
+  await projectKiloCommand(() => ${JSON.stringify(stub)}, async (cwd, args) => {
+    if (args[0] === 'config' && ++reads === 2) {
+      const release = new Promise((resolve) => process.once('message', resolve));
+      process.send('waiting for final Git read');
+      await release;
+    }
+    return readCheckoutGit(cwd, args);
+  });
+} catch (error) { console.error(error.message); process.exitCode = 1; }
+finally { process.disconnect(); }
+`,
+    );
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/bootstrap",
+            headers,
+            payload: { token, password },
+          })
+        ).statusCode,
+      ).toBe(200);
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      expect(login.statusCode).toBe(200);
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/project-profile",
+            headers: auth,
+            payload: {
+              revision: "",
+              repository: "example/project",
+              model: "synthetic-model",
+            },
+          })
+        ).statusCode,
+      ).toBe(200);
+      for (const operation of ["configure", "launch"]) {
+        const running = spawn(
+          process.execPath,
+          [command, operation, workspace],
+          {
+            env,
+            stdio: ["pipe", "ignore", "pipe", "ipc"],
+            timeout: 6000,
+          },
+        );
+        child = running;
+        const closed = new Promise((done) => running.once("close", done));
+        let failure = "";
+        running.stderr!.on("data", (part) => {
+          failure += part.toString();
+        });
+        running.stdin!.on("error", () => undefined);
+        const stalled = new Promise((done) => {
+          running.once("message", done);
+          running.once("close", () => done(null));
+        });
+        running.stdin!.end(
+          operation === "configure"
+            ? "synthetic-inference-client\nsynthetic-execution-observer\n"
+            : undefined,
+        );
+        expect(await stalled, failure).toBe("waiting for final Git read");
+        const checked = await app.inject({
+          url: "/api/kernel/session-check",
+          headers: auth,
+        });
+        expect(checked.statusCode).toBe(200);
+        expect(checked.json()).toMatchObject({ authenticated: true });
+        expect(checked.headers["set-cookie"]).toBeUndefined();
+        running.send("continue");
+        expect(await closed, failure).toBe(0);
+      }
+    } finally {
+      child?.kill();
+      await app.close();
+    }
+  }, 10000);
+
   it("keeps one local, session-protected project profile across restart", async () => {
     const { app, dir, assets } = await fixture();
     let active = app;

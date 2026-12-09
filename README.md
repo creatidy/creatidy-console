@@ -129,6 +129,11 @@ endpoint or key is passed on the command line:
 npm run kilo:project -- launch /path/to/checkout
 ```
 
+If Router advertises reasoning efforts for the selected model, add
+`--reasoning-effort VALUE` after the checkout path. Kilo reports the values
+advertised by Router if the option is missing or unsupported and sends no
+completion in that case. No effort is chosen automatically.
+
 In **Development project**, select **Check latest launch** to see the selected
 model and Router-confirmed target for each captured request, including tool
 continuations. No request or decision ID is entered. Each check produces a dated
