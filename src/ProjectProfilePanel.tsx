@@ -11,6 +11,7 @@ import type { ProjectExecution } from "../server/project-execution";
 const endpoint = "/api/project-profile";
 const unconfirmedSave =
   "The save was not confirmed. Reopen the editor to check the saved profile before retrying.";
+type SessionPhase = "checking" | "busy" | "verified";
 
 export default function ProjectProfilePanel({
   expired,
@@ -108,9 +109,9 @@ function ProfileEditor({
   const [notice, setNotice] = useState("Loading project profile.");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionPhase, setSessionPhase] = useState<SessionPhase>("checking");
   const active = useRef<AbortController | null>(null);
-  const protectedPaused = useRef(false);
+  const phase = useRef<SessionPhase>("checking");
   const saveInFlight = useRef(false);
   const needsReload = useRef(false);
   const onExpired = useEffectEvent(expired);
@@ -141,13 +142,19 @@ function ProfileEditor({
     async function check() {
       if (!current()) return;
       try {
+        // Do not race a proven non-commit with a session receipt that predates it.
+        if (saveInFlight.current) return;
+        if (phase.current !== "busy") {
+          phase.current = "checking";
+          if (loaded) setSessionPhase("checking");
+        }
         const response = await fetch(
           loaded ? "/api/kernel/session-check" : endpoint,
           options(),
         );
         if (!current()) return;
         if (response.status === 401) return onExpired();
-        if (response.status === 403 && protectedPaused.current)
+        if (response.status === 403 && (loaded || phase.current === "busy"))
           return checkFailed();
         if (
           response.status === 503 &&
@@ -155,8 +162,8 @@ function ProfileEditor({
             "session_check_busy"
         ) {
           if (!current()) return;
-          protectedPaused.current = true;
-          setSessionBusy(true);
+          phase.current = "busy";
+          setSessionPhase("busy");
           return;
         }
         if (!current()) return;
@@ -180,11 +187,11 @@ function ProfileEditor({
           setError("");
           loaded = true;
         }
-        protectedPaused.current = false;
-        setSessionBusy(false);
+        phase.current = "verified";
+        setSessionPhase("verified");
       } catch {
         if (!current()) return;
-        if (protectedPaused.current) return;
+        if (phase.current === "busy") return;
         if (loaded) return checkFailed();
         setNotice("");
         setError(
@@ -207,7 +214,7 @@ function ProfileEditor({
     if (
       !lifetime ||
       profile === undefined ||
-      protectedPaused.current ||
+      phase.current !== "verified" ||
       saveInFlight.current ||
       needsReload.current ||
       document.visibilityState !== "visible"
@@ -256,6 +263,17 @@ function ProfileEditor({
         );
         return;
       }
+      if (
+        response.status === 503 &&
+        (await response.json())?.code === "project_save_busy"
+      ) {
+        if (!current()) return;
+        phase.current = "busy";
+        setSessionPhase("busy");
+        setPendingRevision(pendingRevision);
+        setNotice("The profile was not saved. You can retry the save.");
+        return;
+      }
       if (!response.ok) throw new Error();
       const result = (await response.json()) as { profile: ProjectProfile };
       if (!current()) return;
@@ -275,12 +293,15 @@ function ProfileEditor({
     }
   }
 
+  const sessionBusy = sessionPhase === "busy";
   return (
     <>
       <p role="status">
         {sessionBusy
           ? "Console is busy checking your session. Any unsaved edits are kept until the session is verified."
-          : notice}
+          : sessionPhase === "checking" && profile !== undefined
+            ? "Verifying your session."
+            : notice}
       </p>
       {!sessionBusy &&
         profile !== undefined &&
@@ -333,7 +354,12 @@ function ProfileEditor({
               Use the exact ID from Router. Availability and policy are not
               checked here. Do not enter credentials.
             </p>
-            <button type="submit" aria-disabled={saving || needsReload.current}>
+            <button
+              type="submit"
+              aria-disabled={
+                saving || needsReload.current || sessionPhase !== "verified"
+              }
+            >
               Save project profile
             </button>
             <p>Task-fit advice is not available in this editor.</p>
@@ -341,7 +367,16 @@ function ProfileEditor({
         </div>
       )}
       {profile && !sessionBusy && (
-        <ProjectExecutionCheck key={profile.revision} expired={expired} />
+        <div
+          hidden={sessionPhase !== "verified"}
+          inert={sessionPhase !== "verified"}
+        >
+          <ProjectExecutionCheck
+            key={profile.revision}
+            expired={expired}
+            canRead={() => phase.current === "verified"}
+          />
+        </div>
       )}
     </>
   );
@@ -363,7 +398,13 @@ const executionNotices = {
     "Execution observation unavailable. Check the Router connection and version.",
 };
 
-function ProjectExecutionCheck({ expired }: { expired: () => void }) {
+function ProjectExecutionCheck({
+  expired,
+  canRead,
+}: {
+  expired: () => void;
+  canRead: () => boolean;
+}) {
   const active = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{
@@ -374,7 +415,8 @@ function ProjectExecutionCheck({ expired }: { expired: () => void }) {
   useEffect(() => () => active.current?.abort(), []);
 
   async function check() {
-    if (active.current || document.visibilityState !== "visible") return;
+    if (!canRead() || active.current || document.visibilityState !== "visible")
+      return;
     const request = new AbortController();
     active.current = request;
     const visible = () =>

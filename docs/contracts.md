@@ -23,9 +23,15 @@ identify which request committed. The profile persists in Console's private
 state and is included in its ordinary state backup.
 
 A passive session check blocked by a SQLite writer returns `503` with
-`session_check_busy`, not an authentication denial. The project editor keeps the
-draft in memory but hides it, drops execution results and blocks saves while
-waiting for a valid session check. A confirmed denial still clears it.
+`session_check_busy`, not an authentication denial. During passive verification
+the editor hides its previous execution snapshot and blocks observation and
+saves. On contention it drops the snapshot and hides the draft without
+discarding it. If a profile save encounters contention before a commit is
+attempted, it returns `503` with `project_save_busy`. After successful session
+verification the editor offers manual retry with the same draft; it does not
+automatically resubmit. A confirmed denial still clears the editor. Other
+uncertain save results are reconciled by reopening the editor, not by retrying
+the write automatically.
 
 The profile contains no credential fields, network destinations, producer
 permissions or execution grants. Saving a model is not checking its availability
@@ -42,12 +48,14 @@ ownership or a trusted working tree. Kilo uses a disposable home, the one saved
 logical model, a single OpenAI-compatible provider and a dedicated inference
 client. The launcher requires Console state and its disposable home to be
 outside the real checkout. Key configuration also verifies the checkout and
-state path before accepting or storing credentials. The launcher revalidates the
-canonical directory identity and Git's resolved origin at handoff. Git uses a
-sanitized configuration scope: no system or user config, checkout-local
-includes, URL rewrites, or per-worktree config. It does not use or change global
-Kilo configuration or attach to a daemon. The Router remains responsible for
-model availability, admission and enforcing the inference-only client grant.
+state path before accepting or storing credentials. A Router connection replaced
+or cleared while credentials are read is rejected, even at the same origin. The
+launcher revalidates the canonical directory identity and Git's resolved origin
+at handoff. Git uses a sanitized configuration scope: no system or user config,
+checkout-local includes, URL rewrites, or per-worktree config. It does not use
+or change global Kilo configuration or attach to a daemon. The Router remains
+responsible for model availability, admission and enforcing the inference-only
+client grant.
 
 The supported version is the direct Linux executable of
 [Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),

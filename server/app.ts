@@ -49,6 +49,17 @@ import {
 class KernelReadBusy extends Error {}
 const KERNEL_READ_LIMIT = 16;
 
+function sqliteContention(error: unknown) {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "ERR_SQLITE_ERROR" &&
+    "errcode" in error &&
+    typeof error.errcode === "number" &&
+    [5, 6].includes(error.errcode & 0xff)
+  );
+}
+
 declare module "fastify" {
   interface Session {
     owner?: boolean;
@@ -171,7 +182,21 @@ export async function createApp(options: AppOptions) {
     trustProxy: false,
     ...(options.tls ? { https: options.tls } : {}),
   });
-  app.setErrorHandler((error, _request, reply) => {
+  const projectCommitAttempted = new WeakSet<
+    import("fastify").FastifyRequest
+  >();
+  app.setErrorHandler((error, request, reply) => {
+    if (
+      request.method === "POST" &&
+      request.routeOptions.url === "/api/project-profile" &&
+      !projectCommitAttempted.has(request) &&
+      sqliteContention(error)
+    )
+      return reply.code(503).send({
+        code: "project_save_busy",
+        error:
+          "Project profile was not saved; try again after checking your session",
+      });
     const code =
       error && typeof error === "object" && "statusCode" in error
         ? error.statusCode
@@ -273,11 +298,7 @@ export async function createApp(options: AppOptions) {
         if (
           (route === "/api/kernel/session-check" ||
             route === "/api/project-profile") &&
-          "code" in error &&
-          error.code === "ERR_SQLITE_ERROR" &&
-          "errcode" in error &&
-          typeof error.errcode === "number" &&
-          [5, 6].includes(error.errcode & 0xff)
+          sqliteContention(error)
         )
           return resolve({ busy: true });
         reject(error);
@@ -514,18 +535,31 @@ export async function createApp(options: AppOptions) {
       return reply.code(409).send({ error: "Project profile changed" });
     const profile = { ...input, revision: randomBytes(16).toString("hex") };
     const value = JSON.stringify(profile);
-    const result = previous
-      ? db
-          .prepare(
-            "UPDATE settings SET value = ? WHERE name = 'project_profile_v1' AND json_extract(value, '$.revision') = ?",
-          )
-          .run(value, previous.revision)
-      : db
-          .prepare(
-            "INSERT INTO settings (name, value) VALUES ('project_profile_v1', ?) ON CONFLICT (name) DO NOTHING",
-          )
-          .run(value);
-    if (result.changes !== 1)
+    db.exec("BEGIN IMMEDIATE");
+    let written = false;
+    try {
+      const result = previous
+        ? db
+            .prepare(
+              "UPDATE settings SET value = ? WHERE name = 'project_profile_v1' AND json_extract(value, '$.revision') = ?",
+            )
+            .run(value, previous.revision)
+        : db
+            .prepare(
+              "INSERT INTO settings (name, value) VALUES ('project_profile_v1', ?) ON CONFLICT (name) DO NOTHING",
+            )
+            .run(value);
+      if (result.changes === 1) {
+        // A missing receipt after this point must remain ambiguous, including
+        // errors in COMMIT or in Fastify's response hooks.
+        projectCommitAttempted.add(request);
+        db.exec("COMMIT");
+        written = true;
+      }
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
+    if (!written)
       return reply.code(409).send({ error: "Project profile changed" });
     return { profile };
   });

@@ -103,6 +103,12 @@ the API; non-touch checks remain the fallback. A transient check failure hides
 the proposal; the snapshot is discarded and must be requested again. The
 proposal view retries the non-touch check at a bounded interval while visible.
 
+The saved project's execution view also hides its snapshot as soon as passive
+session verification starts and blocks new observations until it succeeds. A
+SQLite writer conflict discards the snapshot without discarding the editor's
+in-memory draft. Save retry is manual and offered only after revalidation when
+the server could establish that no profile commit was attempted.
+
 The optional offline Model Intelligence file inspector accepts explicitly
 selected files of at most 256 KiB each and sends them only to the authenticated
 local Console server for an in-memory check. Both a loopback listener and a

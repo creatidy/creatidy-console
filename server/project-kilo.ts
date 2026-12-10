@@ -349,6 +349,8 @@ export async function projectKiloCommand(
       throw new LaunchRefused(
         "Save a development project in Console before configuring or launching Kilo.",
       );
+    const connection =
+      operation === "configure" ? readRouterConfig(directory) : null;
     const checkout =
       workspace &&
       (await checkoutIdentity(workspace, profile.repository, readGit));
@@ -358,6 +360,10 @@ export async function projectKiloCommand(
       );
 
     if (operation === "configure") {
+      if (!connection)
+        throw new LaunchRefused(
+          "Configure the Router connection in Console first.",
+        );
       const keys = await readCredentialPair();
       const verified = await checkoutIdentity(
         workspace,
@@ -375,9 +381,12 @@ export async function projectKiloCommand(
           "Project configuration changed. Run the launcher again.",
         );
       const router = readRouterConfig(directory);
-      if (!router)
+      if (
+        router?.origin !== connection.origin ||
+        router.fileRevision !== connection.fileRevision
+      )
         throw new LaunchRefused(
-          "Configure the Router connection in Console first.",
+          "Router connection changed. Verify the Router and configure its project keys again.",
         );
       if ([keys.inference, keys.observer].includes(router.credential))
         throw new LaunchRefused(

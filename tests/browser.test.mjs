@@ -633,6 +633,62 @@ it.skipIf(!existsSync(chrome))(
         name: "Historical Kilo execution snapshot",
       });
       await historicalDuringCheck.waitFor();
+      const verifying = Promise.withResolvers();
+      const verify = Promise.withResolvers();
+      const holdVerification = async (route) => {
+        verifying.resolve();
+        await verify.promise;
+        await route.continue();
+      };
+      const saveProject = project.getByRole("button", {
+        name: "Save project profile",
+      });
+      await page.route("**/api/kernel/session-check", holdVerification, {
+        times: 1,
+      });
+      // Capture attempts synchronously, including events sent to hidden controls.
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.profileVerificationAttempts = 0;
+        window.restoreProfileFetch = () => {
+          window.fetch = fetch;
+          delete window.profileVerificationAttempts;
+          delete window.restoreProfileFetch;
+        };
+        window.fetch = (...args) => {
+          if (
+            args[0] === "/api/project-execution" ||
+            (args[0] === "/api/project-profile" && args[1]?.method === "POST")
+          )
+            window.profileVerificationAttempts++;
+          return fetch(...args);
+        };
+      });
+      try {
+        await verifying.promise;
+        await page
+          .getByText("Verifying your session.", { exact: true })
+          .waitFor();
+        expect(await historicalDuringCheck.count()).toBe(0);
+        expect(await checkLaunch.count()).toBe(0);
+        expect(await saveProject.getAttribute("aria-disabled")).toBe("true");
+        await page.evaluate(() => {
+          Array.from(document.querySelectorAll("button"))
+            .find((button) => button.textContent === "Check latest launch")
+            .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          document
+            .querySelector("#project-model")
+            .form.dispatchEvent(
+              new Event("submit", { bubbles: true, cancelable: true }),
+            );
+        });
+        expect(
+          await page.evaluate(() => window.profileVerificationAttempts),
+        ).toBe(0);
+      } finally {
+        verify.resolve();
+      }
+      await historicalDuringCheck.waitFor();
       await model.fill("synthetic-unsaved-while-busy");
       const busyNotice = page.getByText(
         /Console is busy checking your session/,
@@ -676,6 +732,59 @@ it.skipIf(!existsSync(chrome))(
       await busyNotice.waitFor({ state: "hidden", timeout: 8500 });
       expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
       expect(await historicalDuringCheck.count()).toBe(0);
+      const pendingRecovery = Promise.withResolvers();
+      const confirmRecovery = Promise.withResolvers();
+      const holdRecovery = async (route) => {
+        pendingRecovery.resolve();
+        await confirmRecovery.promise;
+        await route.continue();
+      };
+      const saveWriter = new DatabaseSync(join(state, "console.sqlite"));
+      try {
+        await page.route("**/api/kernel/session-check", holdRecovery, {
+          times: 1,
+        });
+        saveWriter.exec("BEGIN IMMEDIATE");
+        const rejected = page.waitForResponse(
+          (response) =>
+            response.url() === `${origin}/api/project-profile` &&
+            response.request().method() === "POST",
+        );
+        await saveProject.press("Enter");
+        const response = await rejected;
+        expect(response.status()).toBe(503);
+        expect((await response.json()).code).toBe("project_save_busy");
+        // The busy UI must come from the save response, not the held poll.
+        await busyNotice.waitFor({ timeout: 3000 });
+        expect(await project.count()).toBe(0);
+        expect(await page.locator("#project-model").inputValue()).toBe(
+          "synthetic-unsaved-while-busy",
+        );
+        const saved = saveWriter
+          .prepare(
+            "SELECT value FROM settings WHERE name = 'project_profile_v1'",
+          )
+          .get();
+        expect(JSON.parse(saved.value).model).toBe("sr-pin:synthetic/late");
+        saveWriter.exec("ROLLBACK");
+        await pendingRecovery.promise;
+        expect(await busyNotice.isVisible()).toBe(true);
+        expect(await checkLaunch.count()).toBe(0);
+      } finally {
+        if (saveWriter.isTransaction) saveWriter.exec("ROLLBACK");
+        saveWriter.close();
+        confirmRecovery.resolve();
+      }
+      await page
+        .getByText("The profile was not saved. You can retry the save.")
+        .waitFor();
+      expect(
+        await page.evaluate(() => window.profileVerificationAttempts),
+      ).toBe(1);
+      expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
+      await saveProject.press("Enter");
+      await page.getByText("Project profile saved.", { exact: true }).waitFor();
+      await page.evaluate(() => window.restoreProfileFetch());
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");
