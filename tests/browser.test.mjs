@@ -11,6 +11,7 @@ import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { expect, it } from "vitest";
@@ -610,6 +611,71 @@ it.skipIf(!existsSync(chrome))(
         .getByText("Saved project profile loaded.", { exact: true })
         .waitFor();
       expect(await model.inputValue()).toBe("sr-pin:synthetic/late");
+      await page.route(
+        "**/api/project-execution",
+        (route) =>
+          route.fulfill({
+            json: {
+              status: "checked",
+              selected: {
+                repository: "example/project",
+                model: "synthetic-before-busy",
+              },
+              requests: [],
+            },
+          }),
+        { times: 1 },
+      );
+      await page
+        .getByRole("button", { name: "Check latest launch" })
+        .press("Enter");
+      const historicalDuringCheck = page.getByRole("group", {
+        name: "Historical Kilo execution snapshot",
+      });
+      await historicalDuringCheck.waitFor();
+      await model.fill("synthetic-unsaved-while-busy");
+      const busyNotice = page.getByText(
+        /Console is busy checking your session/,
+      );
+      const writer = new DatabaseSync(join(state, "console.sqlite"));
+      try {
+        writer.exec("BEGIN IMMEDIATE");
+        await busyNotice.waitFor({ timeout: 8500 });
+        expect(await project.count()).toBe(0);
+        expect(await historicalDuringCheck.count()).toBe(0);
+        expect(
+          await page
+            .getByRole("button", { name: "Check latest launch" })
+            .count(),
+        ).toBe(0);
+        const hiddenDraft = page.locator("#project-model");
+        expect(await hiddenDraft.inputValue()).toBe(
+          "synthetic-unsaved-while-busy",
+        );
+        // Even a submit event dispatched directly on the hidden form is fenced.
+        let writesWhileBusy = 0;
+        const rejectSave = (route) => {
+          writesWhileBusy++;
+          return route.fulfill({ status: 500 });
+        };
+        await page.route("**/api/project-profile", rejectSave);
+        try {
+          await hiddenDraft.evaluate((input) =>
+            input.form.dispatchEvent(
+              new Event("submit", { bubbles: true, cancelable: true }),
+            ),
+          );
+          expect(writesWhileBusy).toBe(0);
+        } finally {
+          await page.unroute("**/api/project-profile", rejectSave);
+        }
+      } finally {
+        if (writer.isTransaction) writer.exec("ROLLBACK");
+        writer.close();
+      }
+      await busyNotice.waitFor({ state: "hidden", timeout: 8500 });
+      expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
+      expect(await historicalDuringCheck.count()).toBe(0);
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");

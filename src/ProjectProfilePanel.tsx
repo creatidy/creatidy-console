@@ -108,7 +108,9 @@ function ProfileEditor({
   const [notice, setNotice] = useState("Loading project profile.");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [sessionBusy, setSessionBusy] = useState(false);
   const active = useRef<AbortController | null>(null);
+  const protectedPaused = useRef(false);
   const saveInFlight = useRef(false);
   const needsReload = useRef(false);
   const onExpired = useEffectEvent(expired);
@@ -134,45 +136,68 @@ function ProfileEditor({
         "Session check failed. Unsaved edits were discarded. Reopen the editor to try again.",
       );
     };
-    void (async () => {
+    let timer: ReturnType<typeof setTimeout>;
+    let loaded = false;
+    async function check() {
+      if (!current()) return;
       try {
-        const response = await fetch(endpoint, options());
+        const response = await fetch(
+          loaded ? "/api/kernel/session-check" : endpoint,
+          options(),
+        );
         if (!current()) return;
         if (response.status === 401) return onExpired();
-        if (!response.ok) throw new Error();
-        const result = (await response.json()) as {
-          profile: ProjectProfile | null;
-        };
+        if (response.status === 403 && protectedPaused.current)
+          return checkFailed();
+        if (
+          response.status === 503 &&
+          (await response.json().catch(() => null))?.code ===
+            "session_check_busy"
+        ) {
+          if (!current()) return;
+          protectedPaused.current = true;
+          setSessionBusy(true);
+          return;
+        }
         if (!current()) return;
-        onProfileRead(result.profile?.revision ?? "");
-        setProfile(result.profile);
-        setNotice(
-          result.profile
-            ? "Saved project profile loaded."
-            : "No project profile saved.",
-        );
+        if (!response.ok) throw new Error();
+        if (loaded) {
+          const result = await response.json();
+          if (!current()) return;
+          if (result?.authenticated !== true) return checkFailed();
+        } else {
+          const result = (await response.json()) as {
+            profile: ProjectProfile | null;
+          };
+          if (!current()) return;
+          onProfileRead(result.profile?.revision ?? "");
+          setProfile(result.profile);
+          setNotice(
+            result.profile
+              ? "Saved project profile loaded."
+              : "No project profile saved.",
+          );
+          setError("");
+          loaded = true;
+        }
+        protectedPaused.current = false;
+        setSessionBusy(false);
       } catch {
         if (!current()) return;
+        if (protectedPaused.current) return;
+        if (loaded) return checkFailed();
         setNotice("");
         setError(
           "Project profile unavailable. Use a local Console and reopen the editor to try again.",
         );
+      } finally {
+        if (current()) timer = setTimeout(() => void check(), 5000);
       }
-    })();
-    const timer = window.setInterval(async () => {
-      if (!current()) return;
-      try {
-        const response = await fetch("/api/kernel/session-check", options());
-        if (!current()) return;
-        if (response.status === 401) onExpired();
-        else if (!response.ok) checkFailed();
-      } catch {
-        if (current()) checkFailed();
-      }
-    }, 5000);
+    }
+    void check();
     return () => {
       lifetime.abort();
-      window.clearInterval(timer);
+      clearTimeout(timer);
     };
   }, []);
 
@@ -182,6 +207,7 @@ function ProfileEditor({
     if (
       !lifetime ||
       profile === undefined ||
+      protectedPaused.current ||
       saveInFlight.current ||
       needsReload.current ||
       document.visibilityState !== "visible"
@@ -251,59 +277,70 @@ function ProfileEditor({
 
   return (
     <>
-      <p role="status">{notice}</p>
-      {profile !== undefined && !saving && pendingRevision !== null && (
-        <p role="status">
-          The earlier save is still unconfirmed. The fields below are an
-          editable draft, not a live view of the saved profile. Reopen the
-          editor to read the saved profile again.
-        </p>
-      )}
-      <p role="alert">{error}</p>
+      <p role="status">
+        {sessionBusy
+          ? "Console is busy checking your session. Any unsaved edits are kept until the session is verified."
+          : notice}
+      </p>
+      {!sessionBusy &&
+        profile !== undefined &&
+        !saving &&
+        pendingRevision !== null && (
+          <p role="status">
+            The earlier save is still unconfirmed. The fields below are an
+            editable draft, not a live view of the saved profile. Reopen the
+            editor to read the saved profile again.
+          </p>
+        )}
+      {!sessionBusy && <p role="alert">{error}</p>}
       {profile !== undefined && (
-        <form
-          onSubmit={(event) => void save(event)}
-          aria-label="Project profile"
-        >
-          <label htmlFor="project-repository">Forgejo repository</label>
-          <input
-            id="project-repository"
-            name="repository"
-            defaultValue={profile?.repository}
-            required
-            maxLength={200}
-            autoComplete="off"
-            spellCheck={false}
-            aria-describedby="project-repository-help"
-            readOnly={saving}
-          />
-          <p id="project-repository-help">
-            Use owner/name on forgejo.creatidy.com. Console does not check
-            repository access in this editor.
-          </p>
-          <label htmlFor="project-model">Router model ID (manual choice)</label>
-          <input
-            id="project-model"
-            name="model"
-            defaultValue={profile?.model}
-            required
-            maxLength={512}
-            autoComplete="off"
-            spellCheck={false}
-            aria-describedby="project-model-help"
-            readOnly={saving}
-          />
-          <p id="project-model-help">
-            Use the exact ID from Router. Availability and policy are not
-            checked here. Do not enter credentials.
-          </p>
-          <button type="submit" aria-disabled={saving || needsReload.current}>
-            Save project profile
-          </button>
-          <p>Task-fit advice is not available in this editor.</p>
-        </form>
+        <div hidden={sessionBusy} inert={sessionBusy}>
+          <form
+            onSubmit={(event) => void save(event)}
+            aria-label="Project profile"
+          >
+            <label htmlFor="project-repository">Forgejo repository</label>
+            <input
+              id="project-repository"
+              name="repository"
+              defaultValue={profile?.repository}
+              required
+              maxLength={200}
+              autoComplete="off"
+              spellCheck={false}
+              aria-describedby="project-repository-help"
+              readOnly={saving}
+            />
+            <p id="project-repository-help">
+              Use owner/name on forgejo.creatidy.com. Console does not check
+              repository access in this editor.
+            </p>
+            <label htmlFor="project-model">
+              Router model ID (manual choice)
+            </label>
+            <input
+              id="project-model"
+              name="model"
+              defaultValue={profile?.model}
+              required
+              maxLength={512}
+              autoComplete="off"
+              spellCheck={false}
+              aria-describedby="project-model-help"
+              readOnly={saving}
+            />
+            <p id="project-model-help">
+              Use the exact ID from Router. Availability and policy are not
+              checked here. Do not enter credentials.
+            </p>
+            <button type="submit" aria-disabled={saving || needsReload.current}>
+              Save project profile
+            </button>
+            <p>Task-fit advice is not available in this editor.</p>
+          </form>
+        </div>
       )}
-      {profile && (
+      {profile && !sessionBusy && (
         <ProjectExecutionCheck key={profile.revision} expired={expired} />
       )}
     </>

@@ -139,14 +139,17 @@ function exists(path: string) {
 }
 
 const execFileAsync = promisify(execFile);
+const gitConfigEnv = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+};
 
 export async function readCheckoutGit(workspace: string, args: string[]) {
   const { stdout } = await execFileAsync("git", args, {
     cwd: workspace,
     env: {
       ...localEnv,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
+      ...gitConfigEnv,
     },
     encoding: "utf8",
     timeout: 2500,
@@ -161,7 +164,7 @@ function pathIdentity(path: string) {
     const target = info.isSymbolicLink()
       ? statSync(path, { bigint: true })
       : info;
-    const key = `${info.dev}:${info.ino}:${target.dev}:${target.ino}`;
+    const key = `${info.dev}:${info.ino}:${target.dev}:${target.ino}${info.isSymbolicLink() ? `:${info.ctimeNs}` : ""}`;
     return target.isDirectory() ? key : `${key}:${target.ctimeNs}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -215,13 +218,32 @@ async function checkoutIdentity(
     const current = () =>
       realpathSync(workspace) === workspace &&
       inputs.every((path, i) => pathIdentity(path) === stamp[i]);
-    const origin = await readGit(workspace, [
+    const keys = await readGit(workspace, [
       "config",
       "--file",
       config,
       "--no-includes",
-      "--get-all",
-      "remote.origin.url",
+      "--null",
+      "--name-only",
+      "--list",
+    ]);
+    if (
+      keys
+        .split("\0")
+        .some((key) =>
+          /^(?:include(?:if)?\.|url\..*\.(?:insteadOf|pushInsteadOf)$|extensions\.worktreeconfig$)/i.test(
+            key,
+          ),
+        )
+    )
+      throw new LaunchRefused(
+        "Use a direct Git origin without Git config includes, URL rewrites, or per-worktree config for this checkout.",
+      );
+    const origin = await readGit(workspace, [
+      "remote",
+      "get-url",
+      "--all",
+      "origin",
     ]);
     if (
       ![
@@ -234,7 +256,8 @@ async function checkoutIdentity(
     if ((await readGit(workspace, resolvePaths)) !== resolved || !current())
       return null;
     return { identity: `${root}:${origin}`, current };
-  } catch {
+  } catch (error) {
+    if (error instanceof LaunchRefused) throw error;
     return null;
   }
 }
@@ -420,6 +443,7 @@ export async function projectKiloCommand(
     };
     const env = {
       ...localEnv,
+      ...gitConfigEnv,
       PATH:
         (process.env.PATH ?? safePath)
           .split(delimiter)

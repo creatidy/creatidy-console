@@ -102,7 +102,10 @@ shim. Only one launch can be active per Console state directory. Set up the
 local Console owner, configure the loopback Router observer in Console, and save
 the repository and exact logical Router model under **Development project**. The
 checkout must already exist and have the selected repository as its Forgejo
-`origin`. No Forgejo token or cloning is required for launch.
+`origin`, declared directly in the repository's Git config. The isolated Git
+check ignores system and user config and rejects checkout-local includes, URL
+rewrites, and per-worktree config. No Forgejo token or cloning is required for
+launch.
 
 At the Router, issue a dedicated inference client with
 `authorization.inference_only: true` and a restriction to the intended model or

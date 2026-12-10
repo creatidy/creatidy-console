@@ -22,6 +22,11 @@ changed revision prevents that earlier request from writing later but does not
 identify which request committed. The profile persists in Console's private
 state and is included in its ordinary state backup.
 
+A passive session check blocked by a SQLite writer returns `503` with
+`session_check_busy`, not an authentication denial. The project editor keeps the
+draft in memory but hides it, drops execution results and blocks saves while
+waiting for a valid session check. A confirmed denial still clears it.
+
 The profile contains no credential fields, network destinations, producer
 permissions or execution grants. Saving a model is not checking its availability
 or policy, connecting to Forgejo or Router, handing off to Kilo, giving MI
@@ -38,10 +43,11 @@ logical model, a single OpenAI-compatible provider and a dedicated inference
 client. The launcher requires Console state and its disposable home to be
 outside the real checkout. Key configuration also verifies the checkout and
 state path before accepting or storing credentials. The launcher revalidates the
-canonical directory identity and Git origin at handoff. It does not use or
-change global Kilo configuration or attach to a daemon. The Router remains
-responsible for model availability, admission and enforcing the inference-only
-client grant.
+canonical directory identity and Git's resolved origin at handoff. Git uses a
+sanitized configuration scope: no system or user config, checkout-local
+includes, URL rewrites, or per-worktree config. It does not use or change global
+Kilo configuration or attach to a daemon. The Router remains responsible for
+model availability, admission and enforcing the inference-only client grant.
 
 The supported version is the direct Linux executable of
 [Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),

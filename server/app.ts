@@ -265,13 +265,30 @@ export async function createApp(options: AppOptions) {
     if (!signed?.valid || !signed.value)
       return reply.code(401).send({ error: "Login required" });
     const { sessionStoreId, sessionId } = Session.decodeSessionId(signed.value);
-    const saved = await new Promise<import("fastify").Session | null>(
-      (resolve, reject) => {
-        store.get(sessionStoreId, (error, value) =>
-          error ? reject(error) : resolve(value ?? null),
-        );
-      },
-    );
+    const result = await new Promise<
+      { saved: import("fastify").Session | null } | { busy: true }
+    >((resolve, reject) => {
+      store.get(sessionStoreId, (error, value) => {
+        if (!error) return resolve({ saved: value ?? null });
+        if (
+          (route === "/api/kernel/session-check" ||
+            route === "/api/project-profile") &&
+          "code" in error &&
+          error.code === "ERR_SQLITE_ERROR" &&
+          "errcode" in error &&
+          typeof error.errcode === "number" &&
+          [5, 6].includes(error.errcode & 0xff)
+        )
+          return resolve({ busy: true });
+        reject(error);
+      });
+    });
+    if ("busy" in result)
+      return reply.code(503).send({
+        code: "session_check_busy",
+        error: "Session check temporarily unavailable",
+      });
+    const { saved } = result;
     const metadata = saved as
       | (import("fastify").Session & {
           __fastifySessionMetadata?: { generation?: string };

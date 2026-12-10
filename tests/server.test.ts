@@ -85,7 +85,7 @@ afterEach(() => {
 });
 
 describe("authenticated application", () => {
-  it("keeps passive owner checks valid during stalled Git validation for Kilo configure and launch", async () => {
+  it("distinguishes actual Kilo writer overlap from a stalled Git check or a revoked session", async () => {
     const { app, dir } = await fixture();
     const workspace = mkdtempSync(join(tmpdir(), "console-project-checkout-"));
     directories.push(workspace);
@@ -119,10 +119,28 @@ describe("authenticated application", () => {
     writeFileSync(
       command,
       `import { projectKiloCommand, readCheckoutGit } from ${JSON.stringify(new URL("../server/project-kilo.ts", import.meta.url).href)};
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
 let reads = 0;
+let holdWriter = process.env.TEST_BARRIER === 'writer';
+const exec = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function (sql) {
+  const result = exec.call(this, sql);
+  if (sql === 'BEGIN IMMEDIATE' && holdWriter && reads === 2) {
+    holdWriter = false;
+    process.send('launcher holds SQLite writer');
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 3000;
+    while (!existsSync(process.env.TEST_RELEASE)) {
+      if (Date.now() >= deadline) throw new Error('test writer barrier expired');
+      Atomics.wait(wait, 0, 0, 10);
+    }
+  }
+  return result;
+};
 try {
   await projectKiloCommand(() => ${JSON.stringify(stub)}, async (cwd, args) => {
-    if (args[0] === 'config' && ++reads === 2) {
+    if (args[0] === 'remote' && ++reads === 2 && process.env.TEST_BARRIER === 'git') {
       const release = new Promise((resolve) => process.once('message', resolve));
       process.send('waiting for final Git read');
       await release;
@@ -171,12 +189,18 @@ finally { process.disconnect(); }
           })
         ).statusCode,
       ).toBe(200);
-      for (const operation of ["configure", "launch"]) {
+      for (const [operation, barrier] of [
+        ["configure", "git"],
+        ["launch", "git"],
+        ["configure", "writer"],
+        ["launch", "writer"],
+      ] as const) {
+        const releaseWriter = join(dir, `release-${operation}-${barrier}`);
         const running = spawn(
           process.execPath,
           [command, operation, workspace],
           {
-            env,
+            env: { ...env, TEST_BARRIER: barrier, TEST_RELEASE: releaseWriter },
             stdio: ["pipe", "ignore", "pipe", "ipc"],
             timeout: 6000,
           },
@@ -197,17 +221,56 @@ finally { process.disconnect(); }
             ? "synthetic-inference-client\nsynthetic-execution-observer\n"
             : undefined,
         );
-        expect(await stalled, failure).toBe("waiting for final Git read");
+        expect(await stalled, failure).toBe(
+          barrier === "git"
+            ? "waiting for final Git read"
+            : "launcher holds SQLite writer",
+        );
         const checked = await app.inject({
           url: "/api/kernel/session-check",
           headers: auth,
         });
-        expect(checked.statusCode).toBe(200);
-        expect(checked.json()).toMatchObject({ authenticated: true });
         expect(checked.headers["set-cookie"]).toBeUndefined();
-        running.send("continue");
+        if (barrier === "writer") {
+          expect(checked.statusCode).toBe(503);
+          expect(checked.json()).toEqual({
+            code: "session_check_busy",
+            error: "Session check temporarily unavailable",
+          });
+          const anonymous = await app.inject({
+            url: "/api/kernel/session-check",
+            headers,
+          });
+          expect(anonymous.statusCode).toBe(401);
+          writeFileSync(releaseWriter, "ready", { mode: 0o600 });
+        } else {
+          expect(checked.statusCode).toBe(200);
+          expect(checked.json()).toMatchObject({ authenticated: true });
+          running.send("continue");
+        }
         expect(await closed, failure).toBe(0);
+        const after = await app.inject({
+          url: "/api/kernel/session-check",
+          headers: auth,
+        });
+        expect(after.statusCode).toBe(200);
+        expect(after.json()).toMatchObject({ authenticated: true });
+        expect(after.headers["set-cookie"]).toBeUndefined();
       }
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/logout",
+            headers: auth,
+            payload: {},
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (await app.inject({ url: "/api/kernel/session-check", headers: auth }))
+          .statusCode,
+      ).toBe(401);
     } finally {
       child?.kill();
       await app.close();

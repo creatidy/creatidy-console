@@ -595,7 +595,50 @@ try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) {
     expect(existsSync(credentialsPath(inside))).toBe(false);
     expect(readdirSync(inside).sort()).toEqual(before);
   }
+  const rewrite = "url.https://example.invalid/another/.insteadOf";
+  git(
+    "config",
+    "--local",
+    "--add",
+    rewrite,
+    "https://forgejo.creatidy.com/example/",
+  );
+  expect(String(git("remote", "get-url", "origin")).trim()).toBe(
+    "https://example.invalid/another/project.git",
+  );
+  expect(configure(sibling).stderr).toContain("Use a direct Git origin");
+  expect(existsSync(credentialsPath(sibling))).toBe(false);
+  git("config", "--local", "--unset-all", rewrite);
+  const included = join(root, "included-git-config");
+  writeFileSync(
+    included,
+    '[remote "origin"]\nurl = https://forgejo.creatidy.com/example/project.git\n',
+  );
+  git("config", "--local", "--unset-all", "remote.origin.url");
+  git("config", "--local", "--add", "include.path", included);
+  expect(String(git("remote", "get-url", "origin")).trim()).toBe(
+    "https://forgejo.creatidy.com/example/project.git",
+  );
+  expect(configure(sibling).stderr).toContain("Use a direct Git origin");
+  expect(existsSync(credentialsPath(sibling))).toBe(false);
+  git("config", "--local", "--unset-all", "include.path");
+  git(
+    "config",
+    "--local",
+    "remote.origin.url",
+    "https://forgejo.creatidy.com/example/project.git",
+  );
   expect(configure(sibling).status).toBe(0);
+  git(
+    "config",
+    "--local",
+    "--add",
+    rewrite,
+    "https://forgejo.creatidy.com/example/",
+  );
+  expect(launch(sibling, root).stderr).toContain("Use a direct Git origin");
+  expect(existsSync(touched)).toBe(false);
+  git("config", "--local", "--unset-all", rewrite);
   for (const [state, temp] of [
     [inside, root],
     [join(link, "private"), root],
