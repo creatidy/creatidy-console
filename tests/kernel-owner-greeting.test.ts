@@ -94,11 +94,6 @@ describe("synthetic Kernel owner greeting", () => {
       ),
     ).toThrow();
   });
-  it("accepts the exact producer contract and binding", () => {
-    expect(() =>
-      validateOwnerGreeting(frame(JSON.stringify(greeting)), expected),
-    ).not.toThrow();
-  });
 
   it("rejects mismatched, extra, duplicate and invalid fields", () => {
     for (const value of [

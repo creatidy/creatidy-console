@@ -979,24 +979,18 @@ it("retains exact int64 event positions without JavaScript rounding", async () =
   channel.close();
 });
 
-it("rejects a progress batch that falsely skips a sequence", async () => {
+it.each([
+  { defect: "a skipped sequence", sequence: 5, kind: "snapshot-changed" },
+  { defect: "a non-string kind", sequence: 4, kind: ["snapshot-changed"] },
+])("rejects progress with $defect", async ({ sequence, kind }) => {
+  const position = { producer: "a".repeat(32), scope: "program", sequence };
   const { client } = await pair((socket, request) => {
     if (request.action === "snapshot") socket.write(response(snapshot()));
     else
       socket.write(
         response({
-          events: [
-            {
-              position: {
-                producer: "a".repeat(32),
-                scope: "program",
-                sequence: 5,
-              },
-              kind: "snapshot-changed",
-              revision: 4,
-            },
-          ],
-          position: { producer: "a".repeat(32), scope: "program", sequence: 5 },
+          events: [{ position, kind, revision: 4 }],
+          position,
           gap: false,
         }),
       );
@@ -1004,33 +998,7 @@ it("rejects a progress batch that falsely skips a sequence", async () => {
   const channel = createLocalOwnerTransport(client, "program");
   await channel.readSnapshot();
   await expect(channel.readSnapshot()).rejects.toThrow();
-});
-
-it("rejects a non-string progress event kind", async () => {
-  const { client } = await pair((socket, request) => {
-    if (request.action === "snapshot") socket.write(response(snapshot()));
-    else
-      socket.write(
-        response({
-          events: [
-            {
-              position: {
-                producer: "a".repeat(32),
-                scope: "program",
-                sequence: 4,
-              },
-              kind: ["snapshot-changed"],
-              revision: 4,
-            },
-          ],
-          position: { producer: "a".repeat(32), scope: "program", sequence: 4 },
-          gap: false,
-        }),
-      );
-  });
-  const channel = createLocalOwnerTransport(client, "program");
-  await channel.readSnapshot();
-  await expect(channel.readSnapshot()).rejects.toThrow();
+  expect(client.destroyed).toBe(true);
 });
 
 it("requires resynchronization when a selected page changes during progress read", async () => {

@@ -268,7 +268,7 @@ describe("synthetic Kernel proposal chunks", () => {
         "program",
       ),
     ).toThrow(UnsupportedOwnerPayload);
-    expect(() =>
+    const parseMalformed = () =>
       assembleLocalOwnerApprovalScope(
         frames(
           chunks(
@@ -278,8 +278,9 @@ describe("synthetic Kernel proposal chunks", () => {
           ),
         ),
         "program",
-      ),
-    ).not.toThrow(UnsupportedOwnerPayload);
+      );
+    expect(parseMalformed).toThrow();
+    expect(parseMalformed).not.toThrow(UnsupportedOwnerPayload);
     for (const altered of [
       { ...value, version: 2 },
       { ...value, policy: null },

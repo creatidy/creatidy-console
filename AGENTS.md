@@ -74,6 +74,37 @@ Policy origin: current owner workflow-migration mandate and current Model
 Intelligence reference; product boundaries remain Console-owned. Earlier
 bootstrap-only budgets are historical, not a second active workflow policy.
 
+## Testing Policy
+
+Contributors and agents must write the minimum sufficient set of reliable tests
+for correctness. Apply the evidence, isolation and CI rules in
+`.kilo/rules/validation.md`. Before adding a test, answer all four questions:
+
+1. What plausible defect, regression or contract violation would it detect?
+2. Why would that defect matter?
+3. Does existing verification already detect it?
+4. Is this the simplest reliable way to detect it?
+
+If any answer is unsatisfactory, do not add the test. Prefer the strongest
+relevant evidence at reasonable maintenance cost, whether unit, integration,
+end-to-end, schema validation, static analysis or another existing check. Reuse
+or extend existing tests first. Add infrastructure, dependencies, fixtures or
+abstractions only for a demonstrated need.
+
+Test observable requirements, invariants, state transitions and meaningful
+failures, not incidental implementation details or accessible private internals.
+Do not mirror production logic in assertions or substitute mock setup and call
+sequences for outcomes. Avoid excessive mocking. Test static documentation,
+Markdown formatting, configuration literals, cron expressions, dependency or
+framework behavior only when they embody an explicit, meaningful contract.
+
+Requirements and approved contracts outrank incidental behavior in tests. Tests
+do not create requirements. Do not test hypothetical requirements or unsupported
+uses. Review each test for necessity, independence, reliability and maintenance
+cost. Removing redundant or low-value tests is an improvement when it preserves
+meaningful evidence. Coverage percentages and counts of tests, assertions or
+passes do not establish correctness by themselves.
+
 ## Independent Review — Conversational Independence
 
 An independent review MUST use a fresh, separate reviewer session without the
