@@ -187,6 +187,7 @@ it.each(["connection", "pair", "clear"])(
     expect(config).toHaveProperty("agent", {
       plan: { permission: { read: "ask", glob: "ask", grep: "ask" } },
       ask: { permission: { read: "ask", glob: "ask", grep: "ask" } },
+      title: { disable: true },
     });
     await (await plugin.server()).config(config);
     expect(readKey).toHaveBeenCalledOnce();
@@ -332,8 +333,37 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
         model: "exact-model",
         stream: true,
         messages: [
-          { role: "tool", content: "previous turn" },
-          { role, content: "latest" },
+          {
+            role: "system",
+            content: "system",
+            cache_control: { type: "ephemeral" },
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "cache_control",
+                cache_control: { type: "ephemeral" },
+              },
+            ],
+          },
+          {
+            role: "assistant",
+            reasoning_content: "synthetic reasoning",
+            tool_calls: [
+              {
+                type: "function",
+                id: "call_synthetic",
+                function: {
+                  name: "read",
+                  arguments: '{"cache_control":"literal"}',
+                },
+                cache_control: { type: "ephemeral" },
+              },
+            ],
+          },
+          { role, content: "latest", cache_control: { type: "ephemeral" } },
         ],
       }),
     });
@@ -363,6 +393,30 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     "high",
     "high",
   ]);
+  expect(requests[2]).toEqual({
+    model: "exact-model",
+    stream: true,
+    reasoning_effort: "high",
+    messages: [
+      { role: "system", content: "system" },
+      { role: "user", content: [{ type: "text", text: "cache_control" }] },
+      {
+        role: "assistant",
+        reasoning_content: "synthetic reasoning",
+        tool_calls: [
+          {
+            type: "function",
+            id: "call_synthetic",
+            function: {
+              name: "read",
+              arguments: '{"cache_control":"literal"}',
+            },
+          },
+        ],
+      },
+      { role: "tool", content: "latest" },
+    ],
+  });
   efforts = ["medium"];
   await expect(send(user.headers, "tool")).rejects.toThrow(
     "values advertised by Router: medium",

@@ -457,6 +457,7 @@ export async function projectKiloCommand(
       small_model: model,
       autoupdate: false,
       share: "disabled",
+      snapshot: false,
       permission: {
         "*": "deny",
         read: "ask",

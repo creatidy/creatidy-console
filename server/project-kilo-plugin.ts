@@ -348,7 +348,12 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         // Kilo reapplies global denies in Plan and Ask. Restore only these
         // prompted tools via its later per-agent rules, not a wider allowlist.
         const permission = { read: "ask", glob: "ask", grep: "ask" };
-        config.agent = { plan: { permission }, ask: { permission } };
+        config.agent = {
+          plan: { permission },
+          ask: { permission },
+          // Kilo's deferred title may reuse approved tool output as input.
+          title: { disable: true },
+        };
         config.command = {};
         config.instructions = [];
         delete config.instruction_origins;
@@ -425,18 +430,39 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
           headers.set("Authorization", `Bearer ${inference}`);
-          if (settings.reasoningEffort !== undefined)
-            headers.delete("content-length");
+          // The bundled SDK hoists Kilo's cache metadata onto these wire
+          // objects. Router does not accept it; leave nested payloads intact.
+          let changed = false;
+          function stripCache(value: unknown) {
+            if (
+              value &&
+              typeof value === "object" &&
+              Object.hasOwn(value, "cache_control")
+            ) {
+              delete (value as { cache_control?: unknown }).cache_control;
+              changed = true;
+            }
+          }
+          if (Array.isArray(request.messages)) {
+            for (const message of request.messages) {
+              stripCache(message);
+              if (message?.role === "user" && Array.isArray(message.content))
+                message.content.forEach(stripCache);
+              if (
+                message?.role === "assistant" &&
+                Array.isArray(message.tool_calls)
+              )
+                message.tool_calls.forEach(stripCache);
+            }
+          }
+          if (settings.reasoningEffort !== undefined) {
+            request.reasoning_effort = settings.reasoningEffort;
+            changed = true;
+          }
+          if (changed) headers.delete("content-length");
           const response = await fetch(endpoint, {
             ...init,
-            ...(settings.reasoningEffort === undefined
-              ? {}
-              : {
-                  body: JSON.stringify({
-                    ...request,
-                    reasoning_effort: settings.reasoningEffort,
-                  }),
-                }),
+            body: changed ? JSON.stringify(request) : init.body,
             headers,
             redirect: "error",
           });
