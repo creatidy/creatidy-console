@@ -123,7 +123,10 @@ type NativeMessage = {
 };
 
 type NativeConfig = {
-  agent?: Record<string, { permission?: Record<string, unknown> }>;
+  agent?: {
+    plan?: { permission?: Record<string, unknown> };
+    ask?: { permission?: Record<string, unknown> };
+  };
   permission?: Record<string, unknown>;
 };
 
@@ -143,6 +146,24 @@ const scopedPermissions = {
   edit: "deny",
   external_directory: "deny",
 } as const;
+
+// Kilo's HTTP schema encodes top-level tool keys in schema order. The
+// nested pattern record is ordered and must still match entry for entry.
+function policySnapshot(config?: NativeConfig) {
+  return JSON.stringify(
+    [
+      config?.permission,
+      config?.agent?.plan?.permission,
+      config?.agent?.ask?.permission,
+    ].map((policy) =>
+      policy
+        ? Object.keys(policy)
+            .sort()
+            .map((key) => [key, policy[key]])
+        : null,
+    ),
+  );
+}
 
 function promptedReadPolicy(migrated: unknown, hasPatterns: boolean) {
   if (migrated === undefined && !hasPatterns) return { "*": "ask" };
@@ -519,7 +540,15 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         const read = promptedReadPolicy(migratedRead, exclusions.hasPatterns);
         const globalPolicy = { ...scopedPermissions, read };
         const permission = { read, glob: "ask", grep: "ask" };
-        const expected = JSON.stringify([globalPolicy, permission, permission]);
+        const agents = {
+          plan: { permission },
+          ask: { permission },
+          title: { disable: true },
+        };
+        const expected = policySnapshot({
+          permission: globalPolicy,
+          agent: agents,
+        });
         const baseURL = `${validateRouterOrigin(settings.origin)}/v1`;
         const endpoint = `${baseURL}/chat/completions`;
         const inference = await (inferenceKey ??= readKey());
@@ -556,13 +585,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
               ? AbortSignal.any([init.signal, deadline])
               : deadline,
           });
-          if (
-            JSON.stringify([
-              active?.permission,
-              active?.agent?.plan?.permission,
-              active?.agent?.ask?.permission,
-            ]) !== expected
-          )
+          if (policySnapshot(active) !== expected)
             throw new Error("Kilo read policy changed. Relaunch Kilo.");
           await requireLogicalModel(
             baseURL,
@@ -633,11 +656,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         config.permission = globalPolicy;
         // Kilo reapplies global denies in Plan and Ask. Reapply the same
         // ordered native read policy, not a new unconditional read ask.
-        config.agent = {
-          plan: { permission },
-          ask: { permission },
-          title: { disable: true },
-        };
+        config.agent = agents;
         (config.provider ??= {})[providerId] = {
           npm: "@ai-sdk/openai-compatible",
           name: "Creatidy Console / Scarcity Router",
