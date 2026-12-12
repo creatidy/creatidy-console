@@ -576,17 +576,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
-          // Kilo can reload config without rerunning the config hook. Recheck
-          // the live native policy before allowing any prompt to leave Kilo.
           checkExclusions();
-          const deadline = AbortSignal.timeout(3500);
-          const { data: active } = await context.client.config.get({
-            signal: init.signal
-              ? AbortSignal.any([init.signal, deadline])
-              : deadline,
-          });
-          if (policySnapshot(active) !== expected)
-            throw new Error("Kilo read policy changed. Relaunch Kilo.");
           await requireLogicalModel(
             baseURL,
             settings.model,
@@ -594,10 +584,6 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             settings.reasoningEffort,
             init.signal,
           );
-          if (!bindingsAreCurrent())
-            throw new Error(
-              "Project Router connection or keys changed. Relaunch Kilo.",
-            );
           headers.set("Authorization", `Bearer ${inference}`);
           // The bundled SDK hoists Kilo's cache metadata onto these wire
           // objects. Router does not accept it; leave nested payloads intact.
@@ -629,12 +615,28 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             changed = true;
           }
           if (changed) headers.delete("content-length");
-          const response = await fetch(endpoint, {
+          const completion: RequestInit = {
             ...init,
             body: changed ? JSON.stringify(request) : init.body,
             headers,
             redirect: "error",
+          };
+          // Discovery can wait. Compare the live Kilo policy after discovery,
+          // then check local revisions without yielding before dispatch.
+          const deadline = AbortSignal.timeout(3500);
+          const { data: active } = await context.client.config.get({
+            signal: init.signal
+              ? AbortSignal.any([init.signal, deadline])
+              : deadline,
           });
+          if (policySnapshot(active) !== expected)
+            throw new Error("Kilo read policy changed. Relaunch Kilo.");
+          checkExclusions();
+          if (!bindingsAreCurrent())
+            throw new Error(
+              "Project Router connection or keys changed. Relaunch Kilo.",
+            );
+          const response = await fetch(endpoint, completion);
           if (kind !== "interactive" && kind !== "tool_continuation")
             return response;
           return captureResponse(response, (id) => record(id, kind));

@@ -404,6 +404,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   const requests: Record<string, unknown>[] = [];
   let shadowed = true;
   let efforts: unknown = ["high"];
+  let holdDiscovery: (() => Promise<void>) | undefined;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
@@ -416,6 +417,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
         expect(new Headers(init.headers).get("authorization")).toBe(
           "Bearer synthetic-inference-client",
         );
+        await holdDiscovery?.();
         return discovery(shadowed, efforts, manifest.model);
       }
       requests.push(JSON.parse(String(init.body)));
@@ -634,6 +636,39 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     entry(id("c"), "tool_continuation"),
     entry(id("a")),
   ]);
+
+  shadowed = false;
+  efforts = ["high"];
+  for (const [change, error] of [
+    [
+      () => {
+        live = { ...config, permission: { read: "deny" } };
+      },
+      "Kilo read policy changed",
+    ],
+    [
+      () => writeFileSync(join(root, ".kilocodeignore"), "fixture.txt\n"),
+      "Kilo read exclusions changed",
+    ],
+  ] as const) {
+    live = config;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    holdDiscovery = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    const request = send(continuedHeaders.headers, "tool");
+    const rejected = expect(request).rejects.toThrow(error);
+    await Promise.race([entered.promise, request]);
+    try {
+      change();
+    } finally {
+      release.resolve();
+    }
+    await rejected;
+    expect(requests).toHaveLength(3);
+  }
 });
 
 it("leaves the canonical file intact and removes an exclusively created partial staging write", () => {
