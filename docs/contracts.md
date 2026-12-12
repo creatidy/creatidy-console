@@ -52,12 +52,15 @@ state path before accepting or storing credentials. A Router connection replaced
 or cleared while credentials are read is rejected, even at the same origin. A
 concurrent project-key replacement or clear likewise invalidates pending input.
 Clear leaves only a revision marker in the private file, even if the slot was
-already empty. The launcher revalidates the canonical directory identity and
-Git's resolved origin at handoff. Git uses a sanitized configuration scope: no
-system or user config, checkout-local includes, URL rewrites, or per-worktree
-config. It does not use or change global Kilo configuration or attach to a
-daemon. The Router remains responsible for model availability, admission and
-enforcing the inference-only client grant.
+already empty. Configure and clear flush the staged credential file before
+replacement and sync its containing directory before reporting success. If the
+replacement is visible but its persistence could not be confirmed, the launcher
+reports uncertainty rather than success. It revalidates the canonical directory
+identity and Git's resolved origin at handoff. Git uses a sanitized
+configuration scope: no system or user config, checkout-local includes, URL
+rewrites, or per-worktree config. It does not use or change global Kilo
+configuration or attach to a daemon. The Router remains responsible for model
+availability, admission and enforcing the inference-only client grant.
 
 The supported version is the direct Linux executable of
 [Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
@@ -68,22 +71,24 @@ manifest stores no credentials. The local provider plugin uses its documented
 [configuration and chat hooks](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
 and the bundled OpenAI-compatible provider. Before publishing that provider the
 hook discards the instruction list and its provenance: the pinned CLI can import
-legacy workspace rules before its project-config guard. This does not disable
-approval-gated read tools. It does not impose Kilo's fallback output ceiling on
-a model with no configured limit. Before each completion it uses the inference
-key for `GET /v1/models` and requires the exact ID to be listed as a logical
-model, not an alias. If Router advertises reasoning efforts, the operator must
-provide one explicitly with `--reasoning-effort VALUE` at launch. The plugin
-checks it against each discovery response and forwards it as `reasoning_effort`
-for the request, including continuations. It does not choose a default.
-Discovery and admission are separate; Router retains the final admission
-decision. The plugin contacts the configured loopback Router directly, never
-follows redirects, and records only the last eight distinct finish-bearing
-interactive response IDs and their bounded request kind on a completed Router
-stream. Ancillary title requests are not execution evidence for the interactive
-turn. Tool calls and their continuations have distinct IDs. An ID is not a
-receipt of execution by itself. Neither prompts, replies, nor Kilo session
-exports are copied into Console state.
+legacy workspace rules before its project-config guard. Prompted native reads
+remain available. If Kilo attaches contextual instructions to a read, the
+integration discards them before the result is stored or sent, retaining the
+approved file content. It does not impose Kilo's fallback output ceiling on a
+model with no configured limit. Before each completion it uses the inference key
+for `GET /v1/models` and requires the exact ID to be listed as a logical model,
+not an alias. If Router advertises reasoning efforts, the operator must provide
+one explicitly with `--reasoning-effort VALUE` at launch. The plugin checks it
+against each discovery response and forwards it as `reasoning_effort` for the
+request, including continuations. It does not choose a default. Discovery and
+admission are separate; Router retains the final admission decision. The plugin
+contacts the configured loopback Router directly, never follows redirects, and
+records only the last eight distinct finish-bearing interactive response IDs and
+their bounded request kind on a completed Router stream. Ancillary title
+requests are not execution evidence for the interactive turn. Tool calls and
+their continuations have distinct IDs. An ID is not a receipt of execution by
+itself. Neither prompts, replies, nor Kilo session exports are copied into
+Console state.
 
 The local authenticated `POST /api/project-execution` takes no input and does
 not run inference. On explicit **Check latest launch**, Console uses a separate

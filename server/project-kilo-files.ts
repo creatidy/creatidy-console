@@ -3,6 +3,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
   lstatSync,
   openSync,
   readSync,
@@ -10,6 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { dirname } from "node:path";
 
 export const completionId = /^chatcmpl-[0-9a-f]{32}$/;
 export const receiptLimit = 8;
@@ -79,18 +81,49 @@ export function replacePrivateJson(
   value: unknown,
   write = writeFileSync,
 ) {
+  replacePrivateFile(path, value, write, false);
+}
+
+export class PrivateJsonPersistenceUncertain extends Error {}
+
+export function replaceDurablePrivateJson(path: string, value: unknown) {
+  replacePrivateFile(path, value, writeFileSync, true);
+}
+
+function replacePrivateFile(
+  path: string,
+  value: unknown,
+  write: typeof writeFileSync,
+  durable: boolean,
+) {
   const next = `${path}.${randomUUID()}.tmp`;
   const contents = JSON.stringify(value);
   const fd = openSync(next, "wx", 0o600);
   try {
     try {
       write(fd, contents);
+      if (durable) fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(next, path);
-  } finally {
+  } catch (error) {
     rmSync(next, { force: true });
+    throw error;
+  }
+  if (!durable) return;
+  try {
+    const parent = openSync(
+      dirname(path),
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      fsyncSync(parent);
+    } finally {
+      closeSync(parent);
+    }
+  } catch {
+    throw new PrivateJsonPersistenceUncertain();
   }
 }
 

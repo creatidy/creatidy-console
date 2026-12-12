@@ -21,7 +21,9 @@ import { openState } from "./state.ts";
 import { readProjectProfile } from "./project-profile.ts";
 import { readRouterConfig, validObserverCredential } from "./router-config.ts";
 import {
+  PrivateJsonPersistenceUncertain,
   privateFileRevision,
+  replaceDurablePrivateJson,
   replacePrivateJson,
 } from "./project-kilo-files.ts";
 import { providerId, validReasoningEffort } from "./project-kilo-plugin.ts";
@@ -339,7 +341,7 @@ export async function projectKiloCommand(
       db.exec("BEGIN IMMEDIATE");
       recoverCredentialStaging(directory);
       // An empty slot needs a new generation too, so it fences pending input.
-      replacePrivateJson(credentialsPath(directory), {
+      replaceDurablePrivateJson(credentialsPath(directory), {
         revision: newId(),
         cleared: true,
       });
@@ -406,7 +408,7 @@ export async function projectKiloCommand(
           "Do not reuse the Router inventory observer key.",
         );
       recoverCredentialStaging(directory);
-      replacePrivateJson(credentialsPath(directory), {
+      replaceDurablePrivateJson(credentialsPath(directory), {
         revision: newId(),
         origin: router.origin,
         connection: router.fileRevision,
@@ -589,6 +591,12 @@ export async function projectKiloCommand(
       for (const signal of signals) process.off(signal, stop);
       settleProjectLaunch(directory, db, id);
     }
+  } catch (error) {
+    if (error instanceof PrivateJsonPersistenceUncertain)
+      throw new LaunchRefused(
+        "The local project Router key change may have taken effect, but its persistence could not be confirmed.",
+      );
+    throw error;
   } finally {
     try {
       db.close();

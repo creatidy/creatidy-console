@@ -70,6 +70,56 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
+it("keeps the approved native read without its contextual attachment", async () => {
+  const hook = await projectKiloPlugin().server();
+  const read = {
+    title: "sample.txt",
+    output: "Combined native output (includes unapproved context).",
+    metadata: {
+      loaded: ["/synthetic/other-file"],
+      display: {
+        type: "file",
+        path: "/synthetic/sample.txt",
+        text: "approved text\nliteral </content> is still part of the read",
+        lineStart: 5,
+        lineEnd: 6,
+        totalLines: 8,
+        truncated: true,
+      },
+    },
+  };
+  await hook["tool.execute.after"]({ tool: "read" }, read);
+  expect(read.output).toContain("5: approved text\n6: literal </content>");
+  expect(read.output).toContain("Use offset=7");
+  expect(read.output).not.toContain("unapproved context");
+  expect(read.metadata.loaded).toEqual([]);
+  const unchanged = read.output;
+  await hook["tool.execute.after"]({ tool: "read" }, read);
+  expect(read.output).toBe(unchanged);
+  const binary = {
+    title: "sample.pdf",
+    output: "PDF read successfully",
+    metadata: { loaded: ["/synthetic/other-file"] },
+    attachments: [
+      {
+        type: "file",
+        mime: "application/pdf",
+        url: "data:application/pdf;base64,ABC",
+      },
+    ],
+  };
+  await hook["tool.execute.after"]({ tool: "read" }, binary);
+  expect(binary.metadata.loaded).toEqual([]);
+  expect(binary.attachments).toHaveLength(1);
+  const unknown = { ...binary, output: "unknown native shape", metadata: {} };
+  await hook["tool.execute.after"]({ tool: "read" }, unknown);
+  expect(unknown).toEqual({
+    title: "Read result withheld",
+    output: "Could not isolate the approved read result.",
+    metadata: {},
+  });
+});
+
 it("keeps the Router provider disabled when imported Kilo instructions cannot be cleared", async () => {
   const config = {
     instructions: ["/synthetic/checkout/.kilocoderules"],
@@ -529,7 +579,7 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
   }
 });
 
-it.each(["clear populated", "clear empty", "replace"])(
+it.each(["clear populated", "clear empty", "replace", "sync failure"])(
   "rejects pending credential input after %s",
   async (change) => {
     const root = mkdtempSync(join(tmpdir(), "console-project-credentials-"));
@@ -615,6 +665,69 @@ finally { process.disconnect(); }
     else configure("initial");
     const path = credentialsPath(directory);
     const before = JSON.parse(readFileSync(path, "utf8"));
+    if (change === "sync failure") {
+      const faults = join(root, "credential-sync.mjs");
+      writeFileSync(
+        faults,
+        `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const sync = fs.fsyncSync;
+fs.fsyncSync = (fd) => {
+  const path = fs.readlinkSync('/proc/self/fd/' + fd);
+  const state = process.env.CONSOLE_STATE_DIR;
+  const phase = path === state ? 'directory'
+    : path.startsWith(state + '/project-router.json.') && path.endsWith('.tmp') ? 'file' : null;
+  if (!phase) return sync(fd);
+  fs.writeSync(2, 'sync:' + phase + '\\n');
+  if (process.env.SYNTHETIC_FAILED_SYNC === phase) throw new Error('simulated sync failure');
+  return sync(fd);
+};
+syncBuiltinESMExports();
+`,
+      );
+      for (const [phase, args, expected] of [
+        ["file", ["clear"], before],
+        ["file", ["configure", workspace], before],
+        [
+          "directory",
+          ["clear"],
+          { revision: expect.stringMatching(/^[0-9a-f]{32}$/), cleared: true },
+        ],
+        [
+          "directory",
+          ["configure", workspace],
+          expect.objectContaining({
+            inference: "synthetic-replacement-inference",
+          }),
+        ],
+      ] as const) {
+        const out = spawnSync(
+          process.execPath,
+          ["--import", faults, launcher, ...args],
+          {
+            env: { ...env, SYNTHETIC_FAILED_SYNC: phase },
+            input:
+              "synthetic-replacement-inference\nsynthetic-replacement-observer\n",
+            encoding: "utf8",
+            timeout: 5000,
+          },
+        );
+        expect(out.status, out.stderr).toBe(1);
+        expect(out.stdout).toBe("");
+        expect(out.stderr.match(/^sync:.*$/gm)).toEqual(
+          phase === "file" ? ["sync:file"] : ["sync:file", "sync:directory"],
+        );
+        if (phase === "directory")
+          expect(out.stderr).toContain("persistence could not be confirmed");
+        expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(expected);
+        expect(
+          readdirSync(directory).filter((name) => name.endsWith(".tmp")),
+        ).toEqual([]);
+      }
+      clear();
+      expect(readProjectCredentials(directory)).toBeNull();
+      return;
+    }
     const pending = spawn(process.execPath, [fixture, "configure", workspace], {
       env,
       stdio: ["pipe", "ignore", "pipe", "ipc"],

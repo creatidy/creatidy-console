@@ -236,12 +236,80 @@ export function completionExtractor(record: (id: string) => void) {
   };
 }
 
-// Kilo 7.8.40 config hook and its bundled OpenAI-compatible provider options.
+// Kilo 7.8.40 hooks and its bundled OpenAI-compatible provider options.
 export function projectKiloPlugin(readKey = receiveInferenceKey) {
   let inferenceKey: Promise<string> | undefined;
   return {
     id: "console-project-receipts",
     server: async () => ({
+      "tool.execute.after": async (
+        input: { tool: string },
+        result: {
+          title: string;
+          output: string;
+          metadata?: {
+            loaded?: unknown;
+            display?: {
+              type: string;
+              path?: string;
+              text?: string;
+              lineStart?: number;
+              lineEnd?: number;
+              totalLines?: number;
+              truncated?: boolean;
+            };
+          };
+          attachments?: unknown;
+        },
+      ) => {
+        if (input.tool !== "read") return;
+        const { loaded, display } = result.metadata ?? {};
+        if (Array.isArray(loaded) && loaded.length === 0) return;
+        // Native Kilo appends contextual instructions to output, not display.text.
+        // Rebuild from the approved read rather than parsing the combined string.
+        if (
+          Array.isArray(loaded) &&
+          display?.type === "file" &&
+          typeof display.text === "string" &&
+          typeof display.path === "string" &&
+          typeof display.lineStart === "number" &&
+          typeof display.lineEnd === "number" &&
+          typeof display.totalLines === "number"
+        ) {
+          const { path, text, lineStart, lineEnd, totalLines, truncated } =
+            display;
+          result.output = [
+            `<path>${path}</path>`,
+            "<type>file</type>",
+            "<content>\n",
+            text
+              .split("\n")
+              .map((line, i) => `${lineStart + i}: ${line}`)
+              .join("\n"),
+            truncated
+              ? `\n(Showing lines ${lineStart}-${lineEnd} of ${totalLines}. Use offset=${lineEnd + 1} to continue.)`
+              : `\n(End of file - total ${totalLines} lines)`,
+            "</content>",
+          ].join("\n");
+          result.metadata!.loaded = [];
+          return;
+        }
+        // The pinned binary read has no contextual text, only approved bytes.
+        if (
+          Array.isArray(loaded) &&
+          (result.output === "Image read successfully" ||
+            result.output === "PDF read successfully") &&
+          Array.isArray(result.attachments) &&
+          result.attachments.length === 1
+        ) {
+          result.metadata!.loaded = [];
+          return;
+        }
+        result.title = "Read result withheld";
+        result.output = "Could not isolate the approved read result.";
+        result.metadata = {};
+        delete result.attachments;
+      },
       "chat.params": async (
         input: Invocation,
         output: { maxOutputTokens?: number | undefined },
