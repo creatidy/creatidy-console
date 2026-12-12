@@ -11,6 +11,7 @@ import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { expect, it } from "vitest";
@@ -334,6 +335,91 @@ it.skipIf(!existsSync(chrome))(
         .waitFor();
       expect(await repository.inputValue()).toBe("example/synthetic-project");
       expect(await model.inputValue()).toBe("sr-pin:synthetic/compact+v1");
+      const checkLaunch = page.getByRole("button", {
+        name: "Check latest launch",
+      });
+      const launchStatus = page.getByRole("status", {
+        name: "Kilo execution check",
+      });
+      await checkLaunch.press("Enter");
+      await launchStatus
+        .getByText(
+          /Configure the dedicated inference and execution observer keys/,
+        )
+        .waitFor();
+      await page.route(
+        "**/api/project-execution",
+        async (route) => {
+          expect(route.request().method()).toBe("POST");
+          expect(route.request().postData()).toBeNull();
+          await route.fulfill({
+            json: {
+              status: "checked",
+              selected: {
+                repository: "example/synthetic-project",
+                model: "selected-logical",
+              },
+              requests: [
+                {
+                  status: "confirmed",
+                  kind: "interactive",
+                  target: {
+                    resource_id: "resource",
+                    provider: "strata",
+                    model: "actual-backend",
+                    variant: "unconfigured",
+                  },
+                },
+                { status: "unverified", kind: "tool_continuation" },
+              ],
+            },
+          });
+        },
+        { times: 1 },
+      );
+      await checkLaunch.press("Enter");
+      await page.getByText(/Selected for launch: selected-logical/).waitFor();
+      await page.getByText(/Executed Router target: actual-backend/).waitFor();
+      await page
+        .getByText(/Tool continuation: Router did not confirm this request/)
+        .waitFor();
+      const historical = page.getByRole("group", {
+        name: "Historical Kilo execution snapshot",
+      });
+      await historical
+        .getByText(/Later launches or connection changes are not reflected/)
+        .waitFor();
+      const firstCheck = await historical
+        .locator("time")
+        .getAttribute("datetime");
+      expect(firstCheck).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+      // The next check sees a superseding CLI launch of the same saved profile.
+      await page.route(
+        "**/api/project-execution",
+        async (route) => {
+          await route.fulfill({
+            json: {
+              status: "checked",
+              selected: {
+                repository: "example/synthetic-project",
+                model: "selected-logical",
+              },
+              requests: [],
+            },
+          });
+        },
+        { times: 1 },
+      );
+      expect(await historical.locator("time").getAttribute("datetime")).toBe(
+        firstCheck,
+      );
+      await checkLaunch.press("Enter");
+      await launchStatus
+        .getByText("No completed Kilo request captured yet.")
+        .waitFor();
+      expect(await historical.getByText(/Executed Router target/).count()).toBe(
+        0,
+      );
       async function interruptProfileSave(nextModel, interrupt) {
         const receiptReady = Promise.withResolvers();
         const releaseReceipt = Promise.withResolvers();
@@ -525,6 +611,213 @@ it.skipIf(!existsSync(chrome))(
         .getByText("Saved project profile loaded.", { exact: true })
         .waitFor();
       expect(await model.inputValue()).toBe("sr-pin:synthetic/late");
+      await page.route(
+        "**/api/project-execution",
+        (route) =>
+          route.fulfill({
+            json: {
+              status: "checked",
+              selected: {
+                repository: "example/project",
+                model: "synthetic-before-busy",
+              },
+              requests: [],
+            },
+          }),
+        { times: 1 },
+      );
+      await page
+        .getByRole("button", { name: "Check latest launch" })
+        .press("Enter");
+      const historicalDuringCheck = page.getByRole("group", {
+        name: "Historical Kilo execution snapshot",
+      });
+      await historicalDuringCheck.waitFor();
+      const verifying = Promise.withResolvers();
+      const verify = Promise.withResolvers();
+      const holdVerification = async (route) => {
+        verifying.resolve();
+        await verify.promise;
+        await route.continue();
+      };
+      const saveProject = project.getByRole("button", {
+        name: "Save project profile",
+      });
+      await page.route("**/api/kernel/session-check", holdVerification, {
+        times: 1,
+      });
+      // Capture attempts synchronously, including events sent to hidden controls.
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.profileVerificationAttempts = 0;
+        window.restoreProfileFetch = () => {
+          window.fetch = fetch;
+          delete window.profileVerificationAttempts;
+          delete window.restoreProfileFetch;
+        };
+        window.fetch = (...args) => {
+          if (
+            args[0] === "/api/project-execution" ||
+            (args[0] === "/api/project-profile" && args[1]?.method === "POST")
+          )
+            window.profileVerificationAttempts++;
+          return fetch(...args);
+        };
+      });
+      try {
+        await verifying.promise;
+        await page
+          .getByText("Verifying your session.", { exact: true })
+          .waitFor();
+        expect(await historicalDuringCheck.count()).toBe(0);
+        expect(await checkLaunch.getAttribute("aria-disabled")).toBe("true");
+        expect(
+          await checkLaunch.evaluate(
+            (button) => button === document.activeElement,
+          ),
+        ).toBe(true);
+        expect(await saveProject.getAttribute("aria-disabled")).toBe("true");
+        await page.evaluate(() => {
+          Array.from(document.querySelectorAll("button"))
+            .find((button) => button.textContent === "Check latest launch")
+            .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          document
+            .querySelector("#project-model")
+            .form.dispatchEvent(
+              new Event("submit", { bubbles: true, cancelable: true }),
+            );
+        });
+        expect(
+          await page.evaluate(() => window.profileVerificationAttempts),
+        ).toBe(0);
+      } finally {
+        verify.resolve();
+      }
+      await historicalDuringCheck.waitFor();
+      expect(
+        await checkLaunch.evaluate(
+          (button) => button === document.activeElement,
+        ),
+      ).toBe(true);
+      await model.fill("synthetic-unsaved-while-busy");
+      await model.focus();
+      const busyNotice = page.getByText(
+        /Console is busy checking your session/,
+      );
+      const writer = new DatabaseSync(join(state, "console.sqlite"));
+      try {
+        writer.exec("BEGIN IMMEDIATE");
+        await busyNotice.waitFor({ timeout: 8500 });
+        expect(
+          await busyNotice.evaluate(
+            (notice) => notice === document.activeElement,
+          ),
+        ).toBe(true);
+        expect(await project.count()).toBe(0);
+        expect(await historicalDuringCheck.count()).toBe(0);
+        expect(
+          await page
+            .getByRole("button", { name: "Check latest launch" })
+            .count(),
+        ).toBe(0);
+        const hiddenDraft = page.locator("#project-model");
+        expect(await hiddenDraft.inputValue()).toBe(
+          "synthetic-unsaved-while-busy",
+        );
+        // Even a submit event dispatched directly on the hidden form is fenced.
+        let writesWhileBusy = 0;
+        const rejectSave = (route) => {
+          writesWhileBusy++;
+          return route.fulfill({ status: 500 });
+        };
+        await page.route("**/api/project-profile", rejectSave);
+        try {
+          await hiddenDraft.evaluate((input) =>
+            input.form.dispatchEvent(
+              new Event("submit", { bubbles: true, cancelable: true }),
+            ),
+          );
+          expect(writesWhileBusy).toBe(0);
+        } finally {
+          await page.unroute("**/api/project-profile", rejectSave);
+        }
+      } finally {
+        if (writer.isTransaction) writer.exec("ROLLBACK");
+        writer.close();
+      }
+      await busyNotice.waitFor({ state: "hidden", timeout: 8500 });
+      expect(
+        await model.evaluate((input) => input === document.activeElement),
+      ).toBe(true);
+      expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
+      expect(await historicalDuringCheck.count()).toBe(0);
+      const pendingRecovery = Promise.withResolvers();
+      const confirmRecovery = Promise.withResolvers();
+      const holdRecovery = async (route) => {
+        pendingRecovery.resolve();
+        await confirmRecovery.promise;
+        await route.continue();
+      };
+      const saveWriter = new DatabaseSync(join(state, "console.sqlite"));
+      try {
+        await page.route("**/api/kernel/session-check", holdRecovery, {
+          times: 1,
+        });
+        saveWriter.exec("BEGIN IMMEDIATE");
+        const rejected = page.waitForResponse(
+          (response) =>
+            response.url() === `${origin}/api/project-profile` &&
+            response.request().method() === "POST",
+        );
+        await saveProject.press("Enter");
+        const response = await rejected;
+        expect(response.status()).toBe(503);
+        expect((await response.json()).code).toBe("project_save_busy");
+        // The busy UI must come from the save response, not the held poll.
+        await busyNotice.waitFor({ timeout: 3000 });
+        expect(
+          await busyNotice.evaluate(
+            (notice) => notice === document.activeElement,
+          ),
+        ).toBe(true);
+        const close = page.getByRole("button", {
+          name: "Close project profile",
+        });
+        await close.focus();
+        expect(await project.count()).toBe(0);
+        expect(await page.locator("#project-model").inputValue()).toBe(
+          "synthetic-unsaved-while-busy",
+        );
+        const saved = saveWriter
+          .prepare(
+            "SELECT value FROM settings WHERE name = 'project_profile_v1'",
+          )
+          .get();
+        expect(JSON.parse(saved.value).model).toBe("sr-pin:synthetic/late");
+        saveWriter.exec("ROLLBACK");
+        await pendingRecovery.promise;
+        expect(await busyNotice.isVisible()).toBe(true);
+        expect(await checkLaunch.count()).toBe(0);
+      } finally {
+        if (saveWriter.isTransaction) saveWriter.exec("ROLLBACK");
+        saveWriter.close();
+        confirmRecovery.resolve();
+      }
+      await page
+        .getByText("The profile was not saved. You can retry the save.")
+        .waitFor();
+      expect(
+        await page.evaluate(() => window.profileVerificationAttempts),
+      ).toBe(1);
+      expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
+      expect(
+        await page
+          .getByRole("button", { name: "Close project profile" })
+          .evaluate((button) => button === document.activeElement),
+      ).toBe(true);
+      await saveProject.press("Enter");
+      await page.getByText("Project profile saved.", { exact: true }).waitFor();
+      await page.evaluate(() => window.restoreProfileFetch());
       await page
         .getByRole("button", { name: "Close project profile" })
         .press("Enter");

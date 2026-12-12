@@ -14,6 +14,7 @@
     "preview": "vite preview",
     "start": "node server/main.ts",
     "bootstrap": "node server/bootstrap.ts issue",
+    "kilo:project": "node server/project-kilo.ts",
     "build": "node scripts/build.mjs",
     "build:native-owner": "node scripts/build-native-owner.mjs",
     "build:check": "node scripts/build.mjs --check",

@@ -13,11 +13,16 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpRequest } from "node:http";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../server/app.ts";
 import { openState } from "../server/state.ts";
+import {
+  clearRouterConfig,
+  writeRouterConfig,
+} from "../server/router-config.ts";
+import { credentialsPath } from "../server/project-execution.ts";
 import { prepareLocalOwnerCommand } from "../server/kernel-owner-v1.ts";
 import type { Session } from "fastify";
 
@@ -84,6 +89,264 @@ afterEach(() => {
 });
 
 describe("authenticated application", () => {
+  it("distinguishes actual Kilo writer overlap from a stalled Git check or a revoked session", async () => {
+    const { app, dir } = await fixture();
+    const workspace = mkdtempSync(join(tmpdir(), "console-project-checkout-"));
+    directories.push(workspace);
+    const env = {
+      PATH: "/usr/bin:/bin",
+      HOME: dir,
+      TMPDIR: dir,
+      CONSOLE_STATE_DIR: dir,
+    };
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: workspace, env });
+    git("init", "-q");
+    git(
+      "remote",
+      "add",
+      "origin",
+      "https://forgejo.creatidy.com/example/project.git",
+    );
+    writeRouterConfig(
+      dir,
+      "http://127.0.0.1:9321",
+      "synthetic-inventory-observer",
+    );
+    const stub = join(dir, "kilo-stub");
+    writeFileSync(
+      stub,
+      '#!/bin/sh\nif test "$1" = --version; then printf "7.8.40\\n"; fi\n',
+      { mode: 0o700 },
+    );
+    const command = join(dir, "launcher-fixture.mjs");
+    writeFileSync(
+      command,
+      `import { projectKiloCommand, readCheckoutGit } from ${JSON.stringify(new URL("../server/project-kilo.ts", import.meta.url).href)};
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
+if (process.env.TEST_BARRIER === 'stdin') {
+  const iterate = process.stdin[Symbol.asyncIterator];
+  process.stdin[Symbol.asyncIterator] = function () {
+    process.send('waiting for credential input');
+    return iterate.call(this);
+  };
+}
+let reads = 0;
+let holdWriter = process.env.TEST_BARRIER === 'writer';
+const exec = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function (sql) {
+  const result = exec.call(this, sql);
+  if (sql === 'BEGIN IMMEDIATE' && holdWriter && reads === 2) {
+    holdWriter = false;
+    process.send('launcher holds SQLite writer');
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 3000;
+    while (!existsSync(process.env.TEST_RELEASE)) {
+      if (Date.now() >= deadline) throw new Error('test writer barrier expired');
+      Atomics.wait(wait, 0, 0, 10);
+    }
+  }
+  return result;
+};
+try {
+  await projectKiloCommand(() => [${JSON.stringify(stub)}], async (cwd, args) => {
+    if (args[0] === 'remote' && ++reads === 2 && process.env.TEST_BARRIER === 'git') {
+      const release = new Promise((resolve) => process.once('message', resolve));
+      process.send('waiting for final Git read');
+      await release;
+    }
+    return readCheckoutGit(cwd, args);
+  });
+} catch (error) { console.error(error.message); process.exitCode = 1; }
+finally { process.disconnect(); }
+`,
+    );
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/bootstrap",
+            headers,
+            payload: { token, password },
+          })
+        ).statusCode,
+      ).toBe(200);
+      const login = await app.inject({
+        method: "POST",
+        url: "/api/login",
+        headers,
+        payload: { password },
+      });
+      expect(login.statusCode).toBe(200);
+      const auth = {
+        ...headers,
+        cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+      };
+      const url = "/api/project-profile";
+      const save = (revision: string, model = "synthetic-model") =>
+        app.inject({
+          method: "POST",
+          url,
+          headers: auth,
+          payload: { revision, repository: "example/project", model },
+        });
+      const saved = await save("");
+      expect(saved.statusCode).toBe(200);
+      const { profile } = saved.json();
+      for (const [operation, barrier] of [
+        ["configure", "git"],
+        ["launch", "git"],
+        ["configure", "writer"],
+        ["launch", "writer"],
+      ] as const) {
+        const releaseWriter = join(dir, `release-${operation}-${barrier}`);
+        const running = spawn(
+          process.execPath,
+          [command, operation, workspace],
+          {
+            env: { ...env, TEST_BARRIER: barrier, TEST_RELEASE: releaseWriter },
+            stdio: ["pipe", "ignore", "pipe", "ipc"],
+            timeout: 6000,
+          },
+        );
+        child = running;
+        const closed = new Promise((done) => running.once("close", done));
+        let failure = "";
+        running.stderr!.on("data", (part) => {
+          failure += part.toString();
+        });
+        running.stdin!.on("error", () => undefined);
+        const stalled = new Promise((done) => {
+          running.once("message", done);
+          running.once("close", () => done(null));
+        });
+        running.stdin!.end(
+          operation === "configure"
+            ? "synthetic-inference-client\nsynthetic-execution-observer\n"
+            : undefined,
+        );
+        expect(await stalled, failure).toBe(
+          barrier === "git"
+            ? "waiting for final Git read"
+            : "launcher holds SQLite writer",
+        );
+        const checked = await app.inject({
+          url: "/api/kernel/session-check",
+          headers: auth,
+        });
+        expect(checked.headers["set-cookie"]).toBeUndefined();
+        if (barrier === "writer") {
+          expect(checked.statusCode).toBe(503);
+          expect(checked.json()).toEqual({
+            code: "session_check_busy",
+            error: "Session check temporarily unavailable",
+          });
+          const anonymous = await app.inject({
+            url: "/api/kernel/session-check",
+            headers,
+          });
+          expect(anonymous.statusCode).toBe(401);
+          const blockedSave = await save(
+            profile.revision,
+            "synthetic-other-model",
+          );
+          expect(blockedSave.statusCode).toBe(503);
+          expect(blockedSave.json().code).toBe("project_save_busy");
+          expect(blockedSave.headers["set-cookie"]).toBeUndefined();
+          writeFileSync(releaseWriter, "ready", { mode: 0o600 });
+        } else {
+          expect(checked.statusCode).toBe(200);
+          expect(checked.json()).toMatchObject({ authenticated: true });
+          running.send("continue");
+        }
+        expect(await closed, failure).toBe(0);
+        const after = await app.inject({
+          url: "/api/kernel/session-check",
+          headers: auth,
+        });
+        expect(after.statusCode).toBe(200);
+        expect(after.json()).toMatchObject({ authenticated: true });
+        expect(after.headers["set-cookie"]).toBeUndefined();
+      }
+      expect((await app.inject({ url, headers: auth })).json()).toEqual({
+        profile,
+      });
+      const existingPair = readFileSync(credentialsPath(dir));
+      for (const change of [
+        "same-origin",
+        "different-origin",
+        "clear",
+      ] as const) {
+        const running = spawn(
+          process.execPath,
+          [command, "configure", workspace],
+          {
+            env: { ...env, TEST_BARRIER: "stdin" },
+            stdio: ["pipe", "ignore", "pipe", "ipc"],
+            timeout: 5000,
+          },
+        );
+        child = running;
+        const closed = new Promise((done) => running.once("close", done));
+        let failure = "";
+        running.stderr!.on("data", (part) => {
+          failure += part.toString();
+        });
+        running.stdin!.on("error", () => undefined);
+        const waiting = new Promise((done) => {
+          running.once("message", done);
+          running.once("close", () => done(null));
+        });
+        expect(await waiting, failure).toBe("waiting for credential input");
+        const writer = new DatabaseSync(join(dir, "console.sqlite"));
+        try {
+          writer.exec("BEGIN IMMEDIATE");
+          if (change === "clear") clearRouterConfig(dir);
+          else
+            writeRouterConfig(
+              dir,
+              change === "same-origin"
+                ? "http://127.0.0.1:9321"
+                : "http://127.0.0.1:9322",
+              "synthetic-inventory-observer",
+            );
+          writer.exec("ROLLBACK");
+        } finally {
+          writer.close();
+        }
+        running.stdin!.end(
+          "synthetic-next-inference\nsynthetic-next-observer\n",
+        );
+        expect(await closed, failure).toBe(1);
+        expect(failure).toContain("Router connection changed.");
+        expect(readFileSync(credentialsPath(dir)).equals(existingPair)).toBe(
+          true,
+        );
+      }
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/logout",
+            headers: auth,
+            payload: {},
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (await app.inject({ url: "/api/kernel/session-check", headers: auth }))
+          .statusCode,
+      ).toBe(401);
+    } finally {
+      child?.kill();
+      await app.close();
+    }
+  }, 10000);
+
   it("keeps one local, session-protected project profile across restart", async () => {
     const { app, dir, assets } = await fixture();
     let active = app;
@@ -123,6 +386,32 @@ describe("authenticated application", () => {
         cookie: String(login.headers["set-cookie"]).split(";")[0]!,
       };
       const read = () => active.inject({ url, headers: auth });
+      const observe = (
+        requestHeaders: typeof auth | typeof headers,
+        payload?: object,
+      ) =>
+        active.inject({
+          method: "POST",
+          url: "/api/project-execution",
+          headers: payload
+            ? requestHeaders
+            : Object.fromEntries(
+                Object.entries(requestHeaders).filter(
+                  ([key]) => key !== "content-type",
+                ),
+              ),
+          ...(payload ? { payload } : {}),
+        });
+      expect((await observe(headers)).statusCode).toBe(401);
+      expect(
+        (await observe({ ...auth, origin: "https://example.invalid" }))
+          .statusCode,
+      ).toBe(403);
+      expect(
+        (await observe(auth, { request_id: "chatcmpl-" + "a".repeat(32) }))
+          .statusCode,
+      ).toBe(400);
+      expect((await observe(auth)).json()).toEqual({ status: "no_profile" });
       const save = (payload: object, requestHeaders = auth) =>
         active.inject({
           method: "POST",
@@ -151,6 +440,42 @@ describe("authenticated application", () => {
         revision: expect.stringMatching(/^[0-9a-f]{32}$/),
       });
       expect((await save(proposed)).statusCode).toBe(409);
+      for (const contention of ["begin", "commit"]) {
+        const blocker = new DatabaseSync(join(dir, "console.sqlite"));
+        const exec = DatabaseSync.prototype.exec;
+        let begins = 0;
+        const barrier = vi
+          .spyOn(DatabaseSync.prototype, "exec")
+          .mockImplementation(function (this: DatabaseSync, sql) {
+            // Session lookup and renewal each take a lock before the profile transaction.
+            if (sql === "BEGIN IMMEDIATE" && ++begins === 3) {
+              if (contention === "begin") exec.call(blocker, "BEGIN IMMEDIATE");
+              else {
+                exec.call(blocker, "BEGIN");
+                blocker.prepare("SELECT value FROM settings").get();
+              }
+            }
+            return exec.call(this, sql);
+          });
+        try {
+          const blocked = await save({
+            ...profile,
+            model: "synthetic-blocked",
+          });
+          expect(begins).toBe(3);
+          if (contention === "begin") {
+            expect(blocked.statusCode).toBe(503);
+            expect(blocked.json().code).toBe("project_save_busy");
+          } else {
+            expect(blocked.statusCode).toBe(500);
+            expect(blocked.json().code).toBeUndefined();
+          }
+        } finally {
+          barrier.mockRestore();
+          blocker.close();
+        }
+        expect((await read()).json()).toEqual({ profile });
+      }
       const edited = await save({
         ...profile,
         model: "exact-replacement:latest",

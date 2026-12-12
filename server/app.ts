@@ -9,7 +9,8 @@ import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { isLoopbackListener, isLoopbackOrigin } from "./loopback.ts";
 import { openState } from "./state.ts";
-import { parseProjectProfile } from "./project-profile.ts";
+import { parseProjectProfile, readProjectProfile } from "./project-profile.ts";
+import { inspectProjectExecution } from "./project-execution.ts";
 import { createRouterObserver, RouterRefreshBusy } from "./router.ts";
 import {
   clearedRouterRevision,
@@ -47,6 +48,17 @@ import {
 
 class KernelReadBusy extends Error {}
 const KERNEL_READ_LIMIT = 16;
+
+function sqliteContention(error: unknown) {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "ERR_SQLITE_ERROR" &&
+    "errcode" in error &&
+    typeof error.errcode === "number" &&
+    [5, 6].includes(error.errcode & 0xff)
+  );
+}
 
 declare module "fastify" {
   interface Session {
@@ -170,7 +182,21 @@ export async function createApp(options: AppOptions) {
     trustProxy: false,
     ...(options.tls ? { https: options.tls } : {}),
   });
-  app.setErrorHandler((error, _request, reply) => {
+  const projectCommitAttempted = new WeakSet<
+    import("fastify").FastifyRequest
+  >();
+  app.setErrorHandler((error, request, reply) => {
+    if (
+      request.method === "POST" &&
+      request.routeOptions.url === "/api/project-profile" &&
+      !projectCommitAttempted.has(request) &&
+      sqliteContention(error)
+    )
+      return reply.code(503).send({
+        code: "project_save_busy",
+        error:
+          "Project profile was not saved; try again after checking your session",
+      });
     const code =
       error && typeof error === "object" && "statusCode" in error
         ? error.statusCode
@@ -248,15 +274,6 @@ export async function createApp(options: AppOptions) {
     };
   };
   const sessionSigner = new Signer(String(signing));
-  const readProjectProfile = () => {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE name = 'project_profile_v1'")
-      .get();
-    if (!row) return null;
-    const profile = parseProjectProfile(JSON.parse(String(row.value)));
-    if (!profile?.revision) throw new Error("Invalid saved project profile");
-    return profile;
-  };
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url;
     if (
@@ -273,13 +290,26 @@ export async function createApp(options: AppOptions) {
     if (!signed?.valid || !signed.value)
       return reply.code(401).send({ error: "Login required" });
     const { sessionStoreId, sessionId } = Session.decodeSessionId(signed.value);
-    const saved = await new Promise<import("fastify").Session | null>(
-      (resolve, reject) => {
-        store.get(sessionStoreId, (error, value) =>
-          error ? reject(error) : resolve(value ?? null),
-        );
-      },
-    );
+    const result = await new Promise<
+      { saved: import("fastify").Session | null } | { busy: true }
+    >((resolve, reject) => {
+      store.get(sessionStoreId, (error, value) => {
+        if (!error) return resolve({ saved: value ?? null });
+        if (
+          (route === "/api/kernel/session-check" ||
+            route === "/api/project-profile") &&
+          sqliteContention(error)
+        )
+          return resolve({ busy: true });
+        reject(error);
+      });
+    });
+    if ("busy" in result)
+      return reply.code(503).send({
+        code: "session_check_busy",
+        error: "Session check temporarily unavailable",
+      });
+    const { saved } = result;
     const metadata = saved as
       | (import("fastify").Session & {
           __fastifySessionMetadata?: { generation?: string };
@@ -298,7 +328,7 @@ export async function createApp(options: AppOptions) {
       return reply.code(401).send({ error: "Login required" });
     if (route === "/api/router") return reply.send(routerObserver.view());
     if (route === "/api/project-profile")
-      return reply.send({ profile: readProjectProfile() });
+      return reply.send({ profile: readProjectProfile(db) });
     return reply.send({
       authenticated: true,
       snapshotStatus: snapshotStatus(),
@@ -500,25 +530,65 @@ export async function createApp(options: AppOptions) {
     const input = parseProjectProfile(request.body);
     if (!input)
       return reply.code(400).send({ error: "Invalid project profile" });
-    const previous = readProjectProfile();
+    const previous = readProjectProfile(db);
     if (input.revision !== (previous?.revision ?? ""))
       return reply.code(409).send({ error: "Project profile changed" });
     const profile = { ...input, revision: randomBytes(16).toString("hex") };
     const value = JSON.stringify(profile);
-    const result = previous
-      ? db
-          .prepare(
-            "UPDATE settings SET value = ? WHERE name = 'project_profile_v1' AND json_extract(value, '$.revision') = ?",
-          )
-          .run(value, previous.revision)
-      : db
-          .prepare(
-            "INSERT INTO settings (name, value) VALUES ('project_profile_v1', ?) ON CONFLICT (name) DO NOTHING",
-          )
-          .run(value);
-    if (result.changes !== 1)
+    db.exec("BEGIN IMMEDIATE");
+    let written = false;
+    try {
+      const result = previous
+        ? db
+            .prepare(
+              "UPDATE settings SET value = ? WHERE name = 'project_profile_v1' AND json_extract(value, '$.revision') = ?",
+            )
+            .run(value, previous.revision)
+        : db
+            .prepare(
+              "INSERT INTO settings (name, value) VALUES ('project_profile_v1', ?) ON CONFLICT (name) DO NOTHING",
+            )
+            .run(value);
+      if (result.changes === 1) {
+        // A missing receipt after this point must remain ambiguous, including
+        // errors in COMMIT or in Fastify's response hooks.
+        projectCommitAttempted.add(request);
+        db.exec("COMMIT");
+        written = true;
+      }
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
+    if (!written)
       return reply.code(409).send({ error: "Project profile changed" });
     return { profile };
+  });
+  let projectObservation = false;
+  app.post("/api/project-execution", async (request, reply) => {
+    if (!localConsoleOrigin())
+      return reply.code(403).send({ error: "Local Console required" });
+    if (!(await authenticated(request)))
+      return reply.code(401).send({ error: "Login required" });
+    if (request.body !== undefined || request.url !== "/api/project-execution")
+      return reply.code(400).send({ error: "Execution check takes no input" });
+    if (projectObservation)
+      return reply
+        .code(429)
+        .send({ error: "Execution check already in progress" });
+    projectObservation = true;
+    try {
+      const evidence = await inspectProjectExecution(
+        options.stateDirectory,
+        db,
+      );
+      if (!(await authenticated(request)))
+        return reply.code(401).send({ error: "Login required" });
+      return evidence;
+    } catch {
+      return reply.code(503).send({ error: "Execution check unavailable" });
+    } finally {
+      projectObservation = false;
+    }
   });
   app.get("/api/router", async (_request, reply) =>
     reply.code(401).send({ error: "Login required" }),

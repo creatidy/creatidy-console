@@ -92,3 +92,67 @@ or producer integration functionality.
 Licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and the
 [reuse record](docs/decisions.md). No proprietary DemandTrace code/assets are
 copied.
+
+## Launch a Saved Development Project
+
+Use a trusted Linux or WSL2 checkout with util-linux `flock`. Install the direct
+native Kilo CLI from a qualified release (7.8.40 or 7.8.32) at
+`/usr/local/bin/kilo` or `/usr/bin/kilo`, checked in that order. The executable
+and its parent directories must be root-owned and not group- or world-writable;
+symlinks and npm shims are not used for discovery. An optional
+`CONSOLE_KILO_BINARY` override accepts a trusted absolute path to the native
+executable. Only one launch can be active per Console state directory. Set up
+the local Console owner, configure the loopback Router observer in Console, and
+save the repository and exact logical Router model under **Development
+project**. The checkout must already exist and have the selected repository as
+its Forgejo `origin`, declared directly in the repository's Git config. The
+isolated Git check ignores system and user config and rejects checkout-local
+includes, URL rewrites, and per-worktree config. No Forgejo token or cloning is
+required for launch.
+
+At the Router, issue a dedicated inference client with
+`authorization.inference_only: true` and a restriction to the intended model or
+resource. Router provisions and enforces this policy; Console cannot verify the
+scope of an opaque key. Native worker lanes are unsupported. Issue a separate
+execution-only observer scoped to that client (`observe_execution_client_id`).
+Do not use the Console inventory key, an administrator credential or a provider
+API key. From the Console source directory, pass the two keys from a private
+file or secret manager on standard input, in order (inference first, execution
+observer second; one per line):
+
+```bash
+npm run kilo:project -- configure /path/to/checkout < /private/path/to/two-key-input
+```
+
+Use the same `CONSOLE_STATE_DIR` as the Console process when it is customized.
+Keep Console state and the temporary Kilo home outside the project checkout.
+Configuration uses the Router connection already saved in Console. Set up the
+project keys again after clearing or replacing that connection, even if its
+address is unchanged. For each launch, run one command; no model, Router
+endpoint or key is passed on the command line:
+
+```bash
+npm run kilo:project -- launch /path/to/checkout
+```
+
+If Router advertises reasoning efforts for the selected model, add
+`--reasoning-effort VALUE` after the checkout path. Kilo reports the values
+advertised by Router if the option is missing or unsupported and sends no
+completion in that case. No effort is chosen automatically.
+
+In **Development project**, select **Check latest launch** to see the selected
+model and Router-confirmed target for each captured request, including tool
+continuations. No request or decision ID is entered. Each check produces a dated
+snapshot of the newest launch with captured responses at check time; later
+changes require a new check. A startup attempt without a response does not
+replace earlier evidence. The launch uses Kilo's normal terminal interface with
+an isolated profile and local provider plugin, no other provider and no project
+MCP; it is not an OS sandbox. This profile enables only the native `question`
+tool. An answer completes one pending question and grants no future tool or
+workspace permission. File reads, search, shell and editor tools are disabled.
+Migrated workspace rules are not included in the automatic prompt. Telemetry and
+sharing are disabled. Managed Kilo config and legacy workspace MCP configuration
+are refused. Use `npm run kilo:project -- clear` to remove the locally stored
+pair. A cleared or replaced connection or key pair blocks new requests in open
+Console-launched Kilo sessions. This does not cancel requests already sent or
+revoke Router grants. Revoke both grants at Router when no longer needed.
