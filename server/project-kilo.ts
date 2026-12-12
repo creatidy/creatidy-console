@@ -462,6 +462,7 @@ export async function projectKiloCommand(
         read: "ask",
         glob: "ask",
         grep: "ask",
+        edit: "deny",
         external_directory: "deny",
       },
     };

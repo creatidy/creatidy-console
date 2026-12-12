@@ -345,7 +345,10 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         // The pinned CLI also imports legacy workspace settings before its
         // project-config guard, including rules that bypass prompted reads.
         config.mcp = {};
-        config.agent = {};
+        // Kilo reapplies global denies in Plan and Ask. Restore only these
+        // prompted tools via its later per-agent rules, not a wider allowlist.
+        const permission = { read: "ask", glob: "ask", grep: "ask" };
+        config.agent = { plan: { permission }, ask: { permission } };
         config.command = {};
         config.instructions = [];
         delete config.instruction_origins;

@@ -670,7 +670,12 @@ it.skipIf(!existsSync(chrome))(
           .getByText("Verifying your session.", { exact: true })
           .waitFor();
         expect(await historicalDuringCheck.count()).toBe(0);
-        expect(await checkLaunch.count()).toBe(0);
+        expect(await checkLaunch.getAttribute("aria-disabled")).toBe("true");
+        expect(
+          await checkLaunch.evaluate(
+            (button) => button === document.activeElement,
+          ),
+        ).toBe(true);
         expect(await saveProject.getAttribute("aria-disabled")).toBe("true");
         await page.evaluate(() => {
           Array.from(document.querySelectorAll("button"))
@@ -689,7 +694,13 @@ it.skipIf(!existsSync(chrome))(
         verify.resolve();
       }
       await historicalDuringCheck.waitFor();
+      expect(
+        await checkLaunch.evaluate(
+          (button) => button === document.activeElement,
+        ),
+      ).toBe(true);
       await model.fill("synthetic-unsaved-while-busy");
+      await model.focus();
       const busyNotice = page.getByText(
         /Console is busy checking your session/,
       );
@@ -697,6 +708,11 @@ it.skipIf(!existsSync(chrome))(
       try {
         writer.exec("BEGIN IMMEDIATE");
         await busyNotice.waitFor({ timeout: 8500 });
+        expect(
+          await busyNotice.evaluate(
+            (notice) => notice === document.activeElement,
+          ),
+        ).toBe(true);
         expect(await project.count()).toBe(0);
         expect(await historicalDuringCheck.count()).toBe(0);
         expect(
@@ -730,6 +746,9 @@ it.skipIf(!existsSync(chrome))(
         writer.close();
       }
       await busyNotice.waitFor({ state: "hidden", timeout: 8500 });
+      expect(
+        await model.evaluate((input) => input === document.activeElement),
+      ).toBe(true);
       expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
       expect(await historicalDuringCheck.count()).toBe(0);
       const pendingRecovery = Promise.withResolvers();
@@ -756,6 +775,15 @@ it.skipIf(!existsSync(chrome))(
         expect((await response.json()).code).toBe("project_save_busy");
         // The busy UI must come from the save response, not the held poll.
         await busyNotice.waitFor({ timeout: 3000 });
+        expect(
+          await busyNotice.evaluate(
+            (notice) => notice === document.activeElement,
+          ),
+        ).toBe(true);
+        const close = page.getByRole("button", {
+          name: "Close project profile",
+        });
+        await close.focus();
         expect(await project.count()).toBe(0);
         expect(await page.locator("#project-model").inputValue()).toBe(
           "synthetic-unsaved-while-busy",
@@ -782,6 +810,11 @@ it.skipIf(!existsSync(chrome))(
         await page.evaluate(() => window.profileVerificationAttempts),
       ).toBe(1);
       expect(await model.inputValue()).toBe("synthetic-unsaved-while-busy");
+      expect(
+        await page
+          .getByRole("button", { name: "Close project profile" })
+          .evaluate((button) => button === document.activeElement),
+      ).toBe(true);
       await saveProject.press("Enter");
       await page.getByText("Project profile saved.", { exact: true }).waitFor();
       await page.evaluate(() => window.restoreProfileFetch());

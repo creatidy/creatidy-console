@@ -184,6 +184,10 @@ it.each(["connection", "pair", "clear"])(
     await (await plugin.server()).config(config);
     expect(config.instructions).toEqual([]);
     expect(config).not.toHaveProperty("instruction_origins");
+    expect(config).toHaveProperty("agent", {
+      plan: { permission: { read: "ask", glob: "ask", grep: "ask" } },
+      ask: { permission: { read: "ask", glob: "ask", grep: "ask" } },
+    });
     await (await plugin.server()).config(config);
     expect(readKey).toHaveBeenCalledOnce();
     const { options } = config.provider![providerId] as {

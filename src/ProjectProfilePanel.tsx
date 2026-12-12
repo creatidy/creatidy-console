@@ -1,6 +1,7 @@
 import {
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -114,6 +115,33 @@ function ProfileEditor({
   const phase = useRef<SessionPhase>("checking");
   const saveInFlight = useRef(false);
   const needsReload = useRef(false);
+  const status = useRef<HTMLParagraphElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const execution = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef<HTMLElement | "execution" | null>(null);
+  function pause() {
+    phase.current = "busy";
+    const focused = document.activeElement;
+    if (focused && focused === execution.current) {
+      restoreFocus.current = "execution";
+      status.current?.focus();
+    } else if (
+      focused instanceof HTMLElement &&
+      form.current?.contains(focused)
+    ) {
+      restoreFocus.current = focused;
+      status.current?.focus();
+    }
+    setSessionPhase("busy");
+  }
+  const onBusy = useEffectEvent(pause);
+  useLayoutEffect(() => {
+    if (sessionPhase !== "verified") return;
+    const target = restoreFocus.current;
+    restoreFocus.current = null;
+    if (document.activeElement === status.current && target)
+      (target === "execution" ? execution.current : target)?.focus();
+  }, [sessionPhase]);
   const onExpired = useEffectEvent(expired);
   const onCheckFailed = useEffectEvent(close);
   const onProfileRead = useEffectEvent((revision: string) => {
@@ -162,8 +190,7 @@ function ProfileEditor({
             "session_check_busy"
         ) {
           if (!current()) return;
-          phase.current = "busy";
-          setSessionPhase("busy");
+          onBusy();
           return;
         }
         if (!current()) return;
@@ -268,8 +295,7 @@ function ProfileEditor({
         (await response.json())?.code === "project_save_busy"
       ) {
         if (!current()) return;
-        phase.current = "busy";
-        setSessionPhase("busy");
+        pause();
         setPendingRevision(pendingRevision);
         setNotice("The profile was not saved. You can retry the save.");
         return;
@@ -296,7 +322,14 @@ function ProfileEditor({
   const sessionBusy = sessionPhase === "busy";
   return (
     <>
-      <p role="status">
+      <p
+        ref={status}
+        role="status"
+        tabIndex={-1}
+        onBlur={() => {
+          restoreFocus.current = null;
+        }}
+      >
         {sessionBusy
           ? "Console is busy checking your session. Any unsaved edits are kept until the session is verified."
           : sessionPhase === "checking" && profile !== undefined
@@ -317,6 +350,7 @@ function ProfileEditor({
       {profile !== undefined && (
         <div hidden={sessionBusy} inert={sessionBusy}>
           <form
+            ref={form}
             onSubmit={(event) => void save(event)}
             aria-label="Project profile"
           >
@@ -367,16 +401,13 @@ function ProfileEditor({
         </div>
       )}
       {profile && !sessionBusy && (
-        <div
-          hidden={sessionPhase !== "verified"}
-          inert={sessionPhase !== "verified"}
-        >
-          <ProjectExecutionCheck
-            key={profile.revision}
-            expired={expired}
-            canRead={() => phase.current === "verified"}
-          />
-        </div>
+        <ProjectExecutionCheck
+          key={profile.revision}
+          expired={expired}
+          canRead={() => phase.current === "verified"}
+          verified={sessionPhase === "verified"}
+          buttonRef={execution}
+        />
       )}
     </>
   );
@@ -401,9 +432,13 @@ const executionNotices = {
 function ProjectExecutionCheck({
   expired,
   canRead,
+  verified,
+  buttonRef,
 }: {
   expired: () => void;
   canRead: () => boolean;
+  verified: boolean;
+  buttonRef: React.Ref<HTMLButtonElement>;
 }) {
   const active = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
@@ -465,50 +500,57 @@ function ProjectExecutionCheck({
       <p>
         <code>npm run kilo:project -- launch /path/to/checkout</code>
       </p>
-      <button type="button" aria-disabled={busy} onClick={() => void check()}>
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-disabled={busy || !verified}
+        onClick={() => void check()}
+      >
         Check latest launch
       </button>
-      <p role="status" aria-label="Kilo execution check">
-        {notice}
-      </p>
-      {result && (
-        <div aria-label="Historical Kilo execution snapshot" role="group">
-          <p>
-            Historical snapshot checked at{" "}
-            <time dateTime={result.checkedAt}>
-              {result.checkedAt.slice(0, 19).replace("T", " ")} UTC
-            </time>
-            . Later launches or connection changes are not reflected until you
-            check again.
-          </p>
-          <p>
-            Selected for launch:{" "}
-            <strong>{result.evidence.selected.model}</strong> (
-            {result.evidence.selected.repository}).
-          </p>
-          {result.evidence.requests.length > 0 && (
-            <ol aria-label="Router requests captured by this check">
-              {result.evidence.requests.map((request, index) => (
-                <li key={index}>
-                  {request.kind === "tool_continuation"
-                    ? "Tool continuation: "
-                    : "Interactive request: "}
-                  {request.status === "confirmed" ? (
-                    <>
-                      Executed Router target:{" "}
-                      <strong>{request.target.model}</strong> (
-                      {request.target.provider}, {request.target.resource_id},{" "}
-                      {request.target.variant}).
-                    </>
-                  ) : (
-                    executionNotices[request.status]
-                  )}
-                </li>
-              ))}
-            </ol>
-          )}
-        </div>
-      )}
+      <div hidden={!verified} inert={!verified}>
+        <p role="status" aria-label="Kilo execution check">
+          {notice}
+        </p>
+        {result && (
+          <div aria-label="Historical Kilo execution snapshot" role="group">
+            <p>
+              Historical snapshot checked at{" "}
+              <time dateTime={result.checkedAt}>
+                {result.checkedAt.slice(0, 19).replace("T", " ")} UTC
+              </time>
+              . Later launches or connection changes are not reflected until you
+              check again.
+            </p>
+            <p>
+              Selected for launch:{" "}
+              <strong>{result.evidence.selected.model}</strong> (
+              {result.evidence.selected.repository}).
+            </p>
+            {result.evidence.requests.length > 0 && (
+              <ol aria-label="Router requests captured by this check">
+                {result.evidence.requests.map((request, index) => (
+                  <li key={index}>
+                    {request.kind === "tool_continuation"
+                      ? "Tool continuation: "
+                      : "Interactive request: "}
+                    {request.status === "confirmed" ? (
+                      <>
+                        Executed Router target:{" "}
+                        <strong>{request.target.model}</strong> (
+                        {request.target.provider}, {request.target.resource_id},{" "}
+                        {request.target.variant}).
+                      </>
+                    ) : (
+                      executionNotices[request.status]
+                    )}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        )}
+      </div>
     </section>
   );
 }
