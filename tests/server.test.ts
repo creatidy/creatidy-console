@@ -150,7 +150,7 @@ DatabaseSync.prototype.exec = function (sql) {
   return result;
 };
 try {
-  await projectKiloCommand(() => ${JSON.stringify(stub)}, async (cwd, args) => {
+  await projectKiloCommand(() => [${JSON.stringify(stub)}], async (cwd, args) => {
     if (args[0] === 'remote' && ++reads === 2 && process.env.TEST_BARRIER === 'git') {
       const release = new Promise((resolve) => process.once('message', resolve));
       process.send('waiting for final Git read');

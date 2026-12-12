@@ -209,6 +209,8 @@ it("keeps the complete native read policy ordered in each offered mode", async (
   expect(Object.entries(config.permission.read as object)).toEqual(expected);
   expect(config.permission.edit).toBe("deny");
   expect(config.permission.external_directory).toBe("deny");
+  expect(config.permission.grep).toBe("deny");
+  expect(config.permission.glob).toBe("ask");
   expect(config).toHaveProperty(
     "agent.plan.permission.read",
     Object.fromEntries(expected),
@@ -278,8 +280,8 @@ it.each(["connection", "pair", "clear"])(
     expect(config.instructions).toEqual([]);
     expect(config).not.toHaveProperty("instruction_origins");
     expect(config).toHaveProperty("agent", {
-      plan: { permission: { read: { "*": "ask" }, glob: "ask", grep: "ask" } },
-      ask: { permission: { read: { "*": "ask" }, glob: "ask", grep: "ask" } },
+      plan: { permission: { read: { "*": "ask" }, glob: "ask", grep: "deny" } },
+      ask: { permission: { read: { "*": "ask" }, glob: "ask", grep: "deny" } },
       title: { disable: true },
     });
     await (await plugin.server(context)).config(config);
@@ -1090,7 +1092,7 @@ it("protects provisioning and prior launch evidence, and disables telemetry for 
   writeFileSync(
     fixture,
     `import { projectKiloCommand } from ${JSON.stringify(new URL("../server/project-kilo.ts", import.meta.url).href)};
-try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) { console.error(error.message); process.exitCode = 1; }
+try { await projectKiloCommand(() => [${JSON.stringify(stub)}]); } catch (error) { console.error(error.message); process.exitCode = 1; }
 `,
   );
   const origin = "http://127.0.0.1:9321";
@@ -1336,6 +1338,8 @@ try { await projectKiloCommand(() => ${JSON.stringify(stub)}); } catch (error) {
 const fs = require('node:fs');
 if (process.argv[2] === '--version') { console.log('7.8.40'); process.exit(0); }
 const manifest = process.env.CONSOLE_KILO_INPUT;
+const permissions = JSON.parse(process.env.KILO_CONFIG_CONTENT).permission;
+if (permissions.grep !== 'deny' || permissions.glob !== 'ask' || permissions['*'] !== 'deny') process.exit(9);
 const contents = fs.readFileSync(manifest, 'utf8');
 const file = JSON.parse(contents).receipt;
 const expected = 'synthetic-inference-client';

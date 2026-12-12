@@ -15,7 +15,15 @@ import {
   statSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { promisify } from "node:util";
 import { openState } from "./state.ts";
 import { readProjectProfile } from "./project-profile.ts";
@@ -27,7 +35,11 @@ import {
   replaceDurablePrivateJson,
   replacePrivateJson,
 } from "./project-kilo-files.ts";
-import { providerId, validReasoningEffort } from "./project-kilo-plugin.ts";
+import {
+  providerId,
+  scopedPermissions,
+  validReasoningEffort,
+} from "./project-kilo-plugin.ts";
 import {
   credentialsPath,
   readProjectCredentialGeneration,
@@ -40,6 +52,7 @@ import {
 
 const newId = () => randomBytes(16).toString("hex");
 const approvedKilo = "7.8.40";
+const installedKilo = ["/usr/local/bin/kilo", "/usr/bin/kilo"] as const;
 const safePath = "/usr/local/bin:/usr/bin:/bin";
 const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
 class LaunchRefused extends Error {}
@@ -56,32 +69,60 @@ function recoverCredentialStaging(directory: string) {
   }
 }
 
-export function nativeKiloExecutable(path: string | undefined) {
-  try {
-    if (!path || !isAbsolute(path)) throw new Error();
-    const executable = realpathSync(path);
-    const fd = openSync(
-      executable,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const info = fstatSync(fd);
-      const magic = Buffer.alloc(4);
-      if (
-        !info.isFile() ||
-        (info.mode & 0o111) === 0 ||
-        readSync(fd, magic, 0, magic.length, 0) !== 4 ||
-        !magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
-      )
+function nativeKiloExecutable(path: string, managed: boolean) {
+  if (!isAbsolute(path)) throw new Error();
+  if (managed) {
+    // lstat on every component rejects symlinks, including parent directories.
+    for (let directory = dirname(path); ; directory = dirname(directory)) {
+      const info = lstatSync(directory);
+      if (!info.isDirectory() || info.uid !== 0 || info.mode & 0o022)
         throw new Error();
-      return executable;
-    } finally {
-      closeSync(fd);
+      if (directory === "/") break;
     }
-  } catch {
-    throw new LaunchRefused(
-      "Set CONSOLE_KILO_BINARY to the absolute path of the trusted native Kilo 7.8.40 Linux executable, not an npm shim or script.",
-    );
+  }
+  const executable = managed ? path : realpathSync(path);
+  const fd = openSync(
+    executable,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const info = fstatSync(fd);
+    const magic = Buffer.alloc(4);
+    if (
+      !info.isFile() ||
+      (info.mode & 0o111) === 0 ||
+      (managed && (info.uid !== 0 || (info.mode & 0o022) !== 0)) ||
+      readSync(fd, magic, 0, magic.length, 0) !== 4 ||
+      !magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+    )
+      throw new Error();
+    return executable;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function* nativeKiloCandidates(
+  override: string | undefined,
+  workspace: string,
+) {
+  if (override !== undefined) {
+    try {
+      yield nativeKiloExecutable(override, false);
+    } catch {
+      throw new LaunchRefused(
+        `Set CONSOLE_KILO_BINARY to the absolute path of the trusted native Kilo ${approvedKilo} Linux executable, not an npm shim or script.`,
+      );
+    }
+    return;
+  }
+  for (const candidate of installedKilo) {
+    try {
+      const executable = nativeKiloExecutable(candidate, true);
+      if (!insideCheckout(workspace, executable)) yield executable;
+    } catch {
+      // Missing or untrusted default candidates are not executed.
+    }
   }
 }
 
@@ -298,7 +339,10 @@ async function readCredentialPair() {
 }
 
 export async function projectKiloCommand(
-  resolveExecutable = nativeKiloExecutable,
+  resolveExecutables: (
+    override: string | undefined,
+    workspace: string,
+  ) => Iterable<string> = nativeKiloCandidates,
   readGit = readCheckoutGit,
 ) {
   const args = process.argv.slice(2);
@@ -448,7 +492,6 @@ export async function projectKiloCommand(
       throw new LaunchRefused(
         "Console state and the temporary Kilo home must be outside the project checkout.",
       );
-    const executable = resolveExecutable(process.env.CONSOLE_KILO_BINARY);
     const model = `${providerId}/${profile.model}`;
     const input = join(temporary, "launch.json");
     const config = {
@@ -459,13 +502,7 @@ export async function projectKiloCommand(
       autoupdate: false,
       share: "disabled",
       snapshot: false,
-      permission: {
-        "*": "deny",
-        glob: "ask",
-        grep: "ask",
-        edit: "deny",
-        external_directory: "deny",
-      },
+      permission: scopedPermissions,
     };
     const env = {
       ...localEnv,
@@ -489,22 +526,31 @@ export async function projectKiloCommand(
       CONSOLE_KILO_INPUT: input,
       KILO_CONFIG_CONTENT: JSON.stringify(config),
     };
-    let version = "";
-    try {
-      version = execFileSync(executable, ["--version"], {
-        env,
-        cwd: temporary,
-        timeout: 5000,
-        maxBuffer: 4096,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch {
-      /* Report a fixed, non-secret installation error below. */
+    const override = process.env.CONSOLE_KILO_BINARY;
+    let executable: string | undefined;
+    for (const candidate of resolveExecutables(override, workspace)) {
+      try {
+        const version = execFileSync(candidate, ["--version"], {
+          env: { ...env, PATH: safePath },
+          cwd: temporary,
+          timeout: 5000,
+          maxBuffer: 4096,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (version === approvedKilo) {
+          executable = candidate;
+          break;
+        }
+      } catch {
+        // Skip a failed version probe without reporting subprocess output.
+      }
     }
-    if (version !== approvedKilo)
+    if (!executable)
       throw new LaunchRefused(
-        `Install native Kilo CLI ${approvedKilo} for this profile.`,
+        override === undefined
+          ? `Install native Kilo CLI ${approvedKilo} as a direct, root-owned executable at ${installedKilo.join(" or ")}, or set CONSOLE_KILO_BINARY to a trusted absolute path.`
+          : `CONSOLE_KILO_BINARY must point to a trusted native Kilo CLI ${approvedKilo} executable.`,
       );
     let exclusions;
     try {

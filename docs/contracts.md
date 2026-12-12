@@ -64,7 +64,11 @@ availability, admission and enforcing the inference-only client grant.
 
 The supported version is the direct Linux executable of
 [Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
-not the npm shim. The launcher passes the inference key over a bounded anonymous
+not the npm shim. Default discovery checks the direct root-owned executables at
+`/usr/local/bin/kilo` and `/usr/bin/kilo` in that order, rejecting symlinks and
+group- or world-writable files and parent directories. The optional trusted
+absolute `CONSOLE_KILO_BINARY` override still requires the native binary and
+exact version. The launcher passes the inference key over a bounded anonymous
 descriptor, not in command arguments, process environment or launch files.
 Abrupt process termination can leave temporary session data, but the launch
 manifest stores no credentials. The local provider plugin uses its documented
@@ -72,11 +76,12 @@ manifest stores no credentials. The local provider plugin uses its documented
 and the bundled OpenAI-compatible provider. Before publishing that provider the
 hook discards the instruction list and its provenance: the pinned CLI can import
 legacy workspace rules before its project-config guard. Native read exclusions
-remain denied; other native reads still ask for approval in the offered modes.
-If Kilo attaches contextual instructions to a read, the integration discards
-them before the result is stored or sent, retaining the approved file content.
-It does not impose Kilo's fallback output ceiling on a model with no configured
-limit. Before each completion it uses the inference key for `GET /v1/models` and
+remain denied; other native reads and filename globbing still ask for approval
+in the offered modes. Content search (`grep`) is disabled. If Kilo attaches
+contextual instructions to a read, the integration discards them before the
+result is stored or sent, retaining the approved file content. It does not
+impose Kilo's fallback output ceiling on a model with no configured limit.
+Before each completion it uses the inference key for `GET /v1/models` and
 requires the exact ID to be listed as a logical model, not an alias. If Router
 advertises reasoning efforts, the operator must provide one explicitly with
 `--reasoning-effort VALUE` at launch. The plugin checks it against each

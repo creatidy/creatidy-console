@@ -139,10 +139,10 @@ type NativeContext = {
   };
 };
 
-const scopedPermissions = {
+export const scopedPermissions = {
   "*": "deny",
   glob: "ask",
-  grep: "ask",
+  grep: "deny",
   edit: "deny",
   external_directory: "deny",
 } as const;
@@ -539,7 +539,8 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           throw new Error("Unexpected source of Kilo read exclusion policy");
         const read = promptedReadPolicy(migratedRead, exclusions.hasPatterns);
         const globalPolicy = { ...scopedPermissions, read };
-        const permission = { read, glob: "ask", grep: "ask" };
+        const { glob, grep } = scopedPermissions;
+        const permission = { read, glob, grep };
         const agents = {
           plan: { permission },
           ask: { permission },
