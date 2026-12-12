@@ -22,6 +22,7 @@ import {
 } from "../server/project-kilo-plugin.ts";
 import {
   privateFileRevision,
+  projectReadExclusions,
   replacePrivateJson,
 } from "../server/project-kilo-files.ts";
 import {
@@ -67,6 +68,10 @@ const discovery = (
     ],
   });
 const directories: string[] = [];
+const nativeContext = (directory: string, active: () => object) => ({
+  directory,
+  client: { config: { get: async () => ({ data: active() }) } },
+});
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -154,6 +159,71 @@ it("keeps the Router provider disabled when imported Kilo instructions cannot be
   expect(readKey).not.toHaveBeenCalled();
 });
 
+it("keeps the complete native read policy ordered in each offered mode", async () => {
+  const root = mkdtempSync(join(tmpdir(), "console-project-read-policy-"));
+  directories.push(root);
+  const file = join(root, ".kilocodeignore");
+  writeFileSync(file, "*\nfixture/*\n!fixture/sample.txt\n");
+  const origin = "http://127.0.0.1:9321";
+  const connection = join(root, "router.json");
+  const pair = credentialsPath(root);
+  const input = join(root, "launch.json");
+  writeRouterConfig(root, origin, "synthetic-inventory-observer");
+  replacePrivateJson(pair, {});
+  replacePrivateJson(input, {
+    workspace: root,
+    exclusions: projectReadExclusions(root),
+    origin,
+    model: "exact-model",
+    receipt: join(root, "ids.json"),
+    connection: { path: connection, revision: privateFileRevision(connection) },
+    pair: { path: pair, revision: privateFileRevision(pair) },
+  });
+  vi.stubEnv("CONSOLE_KILO_INPUT", input);
+  const unavailable = { provider: { [providerId]: {} } };
+  const readKey = vi.fn(async () => "synthetic-inference-client");
+  const plugin = projectKiloPlugin(readKey);
+  await expect(
+    (await plugin.server(nativeContext(root, () => unavailable))).config(
+      unavailable,
+    ),
+  ).rejects.toThrow("Unavailable native Kilo read exclusion policy");
+  expect(unavailable.provider[providerId]).toBeUndefined();
+  expect(readKey).not.toHaveBeenCalled();
+
+  const config = {
+    permission: {
+      read: { "*": "deny", "fixture/*": "deny", "fixture/sample.txt": "allow" },
+      "*": "deny",
+      edit: "deny",
+    } as Record<string, unknown>,
+  };
+  const hook = await plugin.server(nativeContext(root, () => config));
+  await hook.config(config);
+  const expected = [
+    ["*", "deny"],
+    ["fixture/*", "deny"],
+    ["fixture/sample.txt", "ask"],
+  ];
+  expect(Object.keys(config.permission)[0]).toBe("*");
+  expect(Object.entries(config.permission.read as object)).toEqual(expected);
+  expect(config.permission.edit).toBe("deny");
+  expect(config.permission.external_directory).toBe("deny");
+  expect(config).toHaveProperty(
+    "agent.plan.permission.read",
+    Object.fromEntries(expected),
+  );
+  expect(config).toHaveProperty(
+    "agent.ask.permission.read",
+    Object.fromEntries(expected),
+  );
+  writeFileSync(file, "# Changed during startup\n");
+  await expect(hook.config(config)).rejects.toThrow(
+    "Kilo read exclusions changed",
+  );
+  expect(config).not.toHaveProperty(`provider.${providerId}`);
+});
+
 it.each(["connection", "pair", "clear"])(
   "stops new requests from an open Kilo provider after %s changes",
   async (change) => {
@@ -166,6 +236,8 @@ it.each(["connection", "pair", "clear"])(
     writeRouterConfig(root, origin, "synthetic-inventory-observer");
     replacePrivateJson(pair, { fixture: true });
     replacePrivateJson(input, {
+      workspace: root,
+      exclusions: projectReadExclusions(root),
       origin,
       model: "exact-model",
       receipt: join(root, "ids.json"),
@@ -193,7 +265,8 @@ it.each(["connection", "pair", "clear"])(
     const failed = projectKiloPlugin(async () => {
       throw new Error("Synthetic missing inference input");
     });
-    await expect((await failed.server()).config(config)).rejects.toThrow(
+    const context = nativeContext(root, () => config);
+    await expect((await failed.server(context)).config(config)).rejects.toThrow(
       "Synthetic missing inference input",
     );
     expect(config.provider?.[providerId]).toBeUndefined();
@@ -201,15 +274,15 @@ it.each(["connection", "pair", "clear"])(
     // Test successful initialization with the post-migration config too.
     config.instructions = [rule];
     config.instruction_origins = { [rule]: { trusted: false, source: rule } };
-    await (await plugin.server()).config(config);
+    await (await plugin.server(context)).config(config);
     expect(config.instructions).toEqual([]);
     expect(config).not.toHaveProperty("instruction_origins");
     expect(config).toHaveProperty("agent", {
-      plan: { permission: { read: "ask", glob: "ask", grep: "ask" } },
-      ask: { permission: { read: "ask", glob: "ask", grep: "ask" } },
+      plan: { permission: { read: { "*": "ask" }, glob: "ask", grep: "ask" } },
+      ask: { permission: { read: { "*": "ask" }, glob: "ask", grep: "ask" } },
       title: { disable: true },
     });
-    await (await plugin.server()).config(config);
+    await (await plugin.server(context)).config(config);
     expect(readKey).toHaveBeenCalledOnce();
     const { options } = config.provider![providerId] as {
       options: { fetch: typeof fetch };
@@ -276,6 +349,8 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   writeRouterConfig(root, origin, "synthetic-inventory-observer");
   replacePrivateJson(pair, {});
   const manifest = {
+    workspace: root,
+    exclusions: projectReadExclusions(root),
     origin,
     model: "gpt-5-synthetic",
     receipt,
@@ -287,12 +362,21 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   const invocation = {
     agent: "build",
     sessionID: "synthetic-session",
-    message: { sessionID: "synthetic-session" },
+    message: {
+      role: "user" as const,
+      id: "current",
+      sessionID: "synthetic-session",
+    },
     model: { providerID: providerId, limit: { output: 0 } },
   };
+  const config: {
+    provider?: Record<string, unknown>;
+    permission?: Record<string, unknown>;
+  } = {};
+  let live: object = config;
   const hook = await projectKiloPlugin(
     async () => "synthetic-inference-client",
-  ).server();
+  ).server(nativeContext(root, () => live));
   const explicit = {
     maxOutputTokens: 32000,
     options: { reasoningEffort: "medium" },
@@ -315,7 +399,6 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     maxOutputTokens: 32000,
     options: { reasoningEffort: "medium" },
   });
-  const config: { provider?: Record<string, unknown> } = {};
   await hook.config(config);
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   const requests: Record<string, unknown>[] = [];
@@ -350,11 +433,50 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   );
   const user = { headers: {} };
   const title = { headers: {} };
-  await hook["chat.headers"](invocation, user);
-  await hook["chat.headers"](
-    { ...invocation, agent: "title", sessionID: "title-synthetic-session" },
-    title,
+  const toolTurn = { ...invocation.message };
+  const continuedHeaders = { headers: {} };
+  const transform = hook["experimental.chat.messages.transform"];
+  const toolHistory = {
+    info: {
+      id: "tool-response",
+      role: "assistant" as const,
+      sessionID: invocation.sessionID,
+      parentID: toolTurn.id,
+    },
+    parts: [
+      {
+        type: "tool",
+        state: { status: "completed", attachments: [{ mime: "image/png" }] },
+      },
+    ],
+  };
+  await transform(
+    {},
+    { messages: [{ info: toolTurn, parts: [] }, toolHistory] },
   );
+  const oldUser = { ...invocation.message, id: "previous" };
+  await transform(
+    {},
+    {
+      messages: [
+        { info: oldUser, parts: [] },
+        { ...toolHistory, info: { ...toolHistory.info, parentID: oldUser.id } },
+        { info: invocation.message, parts: [] },
+      ],
+    },
+  );
+  await hook["chat.headers"](
+    { ...invocation, message: toolTurn },
+    continuedHeaders,
+  );
+  await hook["chat.headers"](invocation, user);
+  await hook["chat.headers"]({ ...invocation, agent: "title" }, title);
+  const unknown = { headers: {} };
+  await hook["chat.headers"](
+    { ...invocation, message: { ...toolTurn } },
+    unknown,
+  );
+  expect(unknown.headers).toEqual({});
   const send = async (
     headers: HeadersInit,
     role: string,
@@ -409,7 +531,14 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
               },
             ],
           },
-          { role, content: "latest", cache_control: { type: "ephemeral" } },
+          {
+            role: "tool",
+            content: "latest",
+            cache_control: { type: "ephemeral" },
+          },
+          ...(role === "user"
+            ? [{ role, content: "Attached image(s) from tool result:" }]
+            : []),
         ],
       }),
     });
@@ -435,12 +564,18 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     "valid reasoning effort options",
   );
   efforts = ["high"];
+  live = { ...config, permission: { read: "deny" } };
+  await expect(send(user.headers, "user")).rejects.toThrow(
+    "Kilo read policy changed",
+  );
+  expect(streams).toHaveLength(0);
+  live = config;
   await expect(send(user.headers, "tool", "medium")).rejects.toThrow(
     "does not match the explicitly selected reasoning effort",
   );
   const interactive = (await send(user.headers, "user")).text();
   const ancillary = (await send(title.headers, "user")).text();
-  const continued = (await send(user.headers, "tool")).text();
+  const continued = (await send(continuedHeaders.headers, "user")).text();
   expect(requests.map((request) => request.reasoning_effort)).toEqual([
     "high",
     "high",
@@ -468,6 +603,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
         ],
       },
       { role: "tool", content: "latest" },
+      { role: "user", content: "Attached image(s) from tool result:" },
     ],
   });
   efforts = ["medium"];

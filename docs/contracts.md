@@ -71,24 +71,26 @@ manifest stores no credentials. The local provider plugin uses its documented
 [configuration and chat hooks](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
 and the bundled OpenAI-compatible provider. Before publishing that provider the
 hook discards the instruction list and its provenance: the pinned CLI can import
-legacy workspace rules before its project-config guard. Prompted native reads
-remain available. If Kilo attaches contextual instructions to a read, the
-integration discards them before the result is stored or sent, retaining the
-approved file content. It does not impose Kilo's fallback output ceiling on a
-model with no configured limit. Before each completion it uses the inference key
-for `GET /v1/models` and requires the exact ID to be listed as a logical model,
-not an alias. If Router advertises reasoning efforts, the operator must provide
-one explicitly with `--reasoning-effort VALUE` at launch. The plugin checks it
-against each discovery response and forwards it as `reasoning_effort` for the
-request, including continuations. It does not choose a default. Discovery and
-admission are separate; Router retains the final admission decision. The plugin
-contacts the configured loopback Router directly, never follows redirects, and
-records only the last eight distinct finish-bearing interactive response IDs and
-their bounded request kind on a completed Router stream. Ancillary title
-requests are not execution evidence for the interactive turn. Tool calls and
-their continuations have distinct IDs. An ID is not a receipt of execution by
-itself. Neither prompts, replies, nor Kilo session exports are copied into
-Console state.
+legacy workspace rules before its project-config guard. Native read exclusions
+remain denied; other native reads still ask for approval in the offered modes.
+If Kilo attaches contextual instructions to a read, the integration discards
+them before the result is stored or sent, retaining the approved file content.
+It does not impose Kilo's fallback output ceiling on a model with no configured
+limit. Before each completion it uses the inference key for `GET /v1/models` and
+requires the exact ID to be listed as a logical model, not an alias. If Router
+advertises reasoning efforts, the operator must provide one explicitly with
+`--reasoning-effort VALUE` at launch. The plugin checks it against each
+discovery response and forwards it as `reasoning_effort` for the request,
+including continuations. It does not choose a default. Discovery and admission
+are separate; Router retains the final admission decision. The plugin contacts
+the configured loopback Router directly, never follows redirects, and records
+only the last eight distinct finish-bearing interactive response IDs and their
+bounded request kind on a completed Router stream. Ancillary title requests are
+not execution evidence for the interactive turn. Tool calls and their
+continuations have distinct IDs. The request kind follows Kilo's current turn,
+not the last serialized role, which can represent a tool attachment. An ID is
+not a receipt of execution by itself. Neither prompts, replies, nor Kilo session
+exports are copied into Console state.
 
 The local authenticated `POST /api/project-execution` takes no input and does
 not run inference. On explicit **Check latest launch**, Console uses a separate

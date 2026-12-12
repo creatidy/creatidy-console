@@ -23,6 +23,7 @@ import { readRouterConfig, validObserverCredential } from "./router-config.ts";
 import {
   PrivateJsonPersistenceUncertain,
   privateFileRevision,
+  projectReadExclusions,
   replaceDurablePrivateJson,
   replacePrivateJson,
 } from "./project-kilo-files.ts";
@@ -460,7 +461,6 @@ export async function projectKiloCommand(
       snapshot: false,
       permission: {
         "*": "deny",
-        read: "ask",
         glob: "ask",
         grep: "ask",
         edit: "deny",
@@ -506,6 +506,14 @@ export async function projectKiloCommand(
       throw new LaunchRefused(
         `Install native Kilo CLI ${approvedKilo} for this profile.`,
       );
+    let exclusions;
+    try {
+      exclusions = projectReadExclusions(workspace);
+    } catch {
+      throw new LaunchRefused(
+        "Cannot verify the checkout's Kilo read exclusions.",
+      );
+    }
     const id = newId();
     const run = runDirectory(directory, id);
     settleProjectLaunch(directory, db);
@@ -539,6 +547,8 @@ export async function projectKiloCommand(
         throw new LaunchRefused("Project credential state is unavailable.");
       mkdirSync(run, { mode: 0o700 });
       replacePrivateJson(input, {
+        workspace,
+        exclusions,
         origin: keys.origin,
         model: profile.model,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),

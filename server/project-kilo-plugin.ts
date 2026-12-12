@@ -4,6 +4,7 @@ import { validateRouterOrigin } from "./router-config.ts";
 import {
   completionId,
   privateFileRevision,
+  projectReadExclusions,
   readCompletionIds,
   readPrivateJson,
   receiptLimit,
@@ -105,6 +106,63 @@ type Invocation = {
   message: { sessionID: string };
   model: { providerID: string; limit: { output: number } };
 };
+
+type NativeMessage = {
+  info: {
+    id: string;
+    sessionID: string;
+    role: "assistant" | "user";
+    parentID?: string;
+    summary?: boolean | object;
+  };
+  parts: {
+    type: string;
+    metadata?: { providerExecuted?: boolean };
+    state?: { status: string; metadata?: { interrupted?: boolean } };
+  }[];
+};
+
+type NativeConfig = {
+  agent?: Record<string, { permission?: Record<string, unknown> }>;
+  permission?: Record<string, unknown>;
+};
+
+type NativeContext = {
+  directory: string;
+  client: {
+    config: {
+      get(options: { signal: AbortSignal }): Promise<{ data?: NativeConfig }>;
+    };
+  };
+};
+
+const scopedPermissions = {
+  "*": "deny",
+  glob: "ask",
+  grep: "ask",
+  edit: "deny",
+  external_directory: "deny",
+} as const;
+
+function promptedReadPolicy(migrated: unknown, hasPatterns: boolean) {
+  if (migrated === undefined && !hasPatterns) return { "*": "ask" };
+  if (
+    !migrated ||
+    typeof migrated !== "object" ||
+    Array.isArray(migrated) ||
+    !Object.hasOwn(migrated, "*")
+  )
+    throw new Error("Unavailable native Kilo read exclusion policy");
+  // Keep the native last-match ordering, including negations, but never
+  // carry an imported automatic allow into the scoped profile.
+  return Object.fromEntries(
+    Object.entries(migrated).map(([pattern, action]) => {
+      if (action !== "allow" && action !== "ask" && action !== "deny")
+        throw new Error("Invalid native Kilo read exclusion policy");
+      return [pattern, action === "deny" ? "deny" : "ask"];
+    }),
+  );
+}
 
 // Router's pinned SSE writer emits one complete JSON object per data line.
 // Observe it on the response's own stream, without changing bytes sent to Kilo.
@@ -239,9 +297,41 @@ export function completionExtractor(record: (id: string) => void) {
 // Kilo 7.8.40 hooks and its bundled OpenAI-compatible provider options.
 export function projectKiloPlugin(readKey = receiveInferenceKey) {
   let inferenceKey: Promise<string> | undefined;
+  const purposes = new WeakMap<object, RequestKind>();
   return {
     id: "console-project-receipts",
-    server: async () => ({
+    server: async (context?: NativeContext) => ({
+      "experimental.chat.messages.transform": async (
+        _input: object,
+        { messages }: { messages: NativeMessage[] },
+      ) => {
+        // Pinned Kilo passes the same user info object to chat.headers. Use
+        // the native parent relationship before attachments become user text.
+        const latest = new Map<string, NativeMessage>();
+        for (const message of messages) {
+          if (message.info.role === "assistant" && message.info.parentID)
+            latest.set(message.info.parentID, message);
+        }
+        for (const { info } of messages) {
+          if (info.role !== "user") continue;
+          const assistant = latest.get(info.id);
+          const continuation =
+            assistant?.info.sessionID === info.sessionID &&
+            !assistant.info.summary &&
+            assistant.parts.some(
+              (part) =>
+                part.type === "tool" &&
+                !part.metadata?.providerExecuted &&
+                (part.state?.status === "completed" ||
+                  (part.state?.status === "error" &&
+                    !part.state.metadata?.interrupted)),
+            );
+          purposes.set(
+            info,
+            continuation ? "tool_continuation" : "interactive",
+          );
+        }
+      },
       "tool.execute.after": async (
         input: { tool: string },
         result: {
@@ -343,12 +433,14 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         input: Invocation,
         output: { headers: Record<string, string> },
       ) => {
+        const purpose = purposes.get(input.message);
         if (
+          purpose &&
           input.model.providerID === providerId &&
           input.sessionID === input.message.sessionID &&
           !["title", "summary", "compaction"].includes(input.agent)
         )
-          output.headers[localPurpose] = "interactive";
+          output.headers[localPurpose] = purpose;
       },
       async config(config: {
         mcp?: unknown;
@@ -357,20 +449,19 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         instructions?: unknown;
         instruction_origins?: unknown;
         provider?: Record<string, unknown>;
+        permission?: Record<string, unknown>;
+        permission_origins?: { read?: unknown };
       }) {
         if (config.provider) delete config.provider[providerId];
+        const migratedRead = config.permission?.read;
+        // Keep the wildcard first even if the native migration inserted read
+        // before it. Until verification succeeds, no read override is active.
+        config.permission = scopedPermissions;
         // The pinned CLI also imports legacy workspace settings before its
         // project-config guard, including rules that bypass prompted reads.
         config.mcp = {};
-        // Kilo reapplies global denies in Plan and Ask. Restore only these
-        // prompted tools via its later per-agent rules, not a wider allowlist.
-        const permission = { read: "ask", glob: "ask", grep: "ask" };
-        config.agent = {
-          plan: { permission },
-          ask: { permission },
-          // Kilo's deferred title may reuse approved tool output as input.
-          title: { disable: true },
-        };
+        // Kilo's deferred title may reuse approved tool output as input.
+        config.agent = { title: { disable: true } };
         config.command = {};
         config.instructions = [];
         delete config.instruction_origins;
@@ -378,6 +469,8 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         if (!input || !isAbsolute(input))
           throw new Error("Missing local launch");
         const settings = readPrivateJson(input) as {
+          workspace: string;
+          exclusions: ReturnType<typeof projectReadExclusions>;
           origin: string;
           model: string;
           reasoningEffort?: string;
@@ -397,6 +490,9 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           );
         if (
           !settings ||
+          typeof settings.workspace !== "string" ||
+          !isAbsolute(settings.workspace) ||
+          settings.workspace !== context?.directory ||
           typeof settings.origin !== "string" ||
           typeof settings.model !== "string" ||
           !/^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,255}$/.test(settings.model) ||
@@ -408,6 +504,22 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           !bindingsAreCurrent()
         )
           throw new Error("Invalid saved Kilo launch");
+        const checkExclusions = () => {
+          const current = projectReadExclusions(settings.workspace);
+          if (
+            current.revision !== settings.exclusions?.revision ||
+            current.hasPatterns !== settings.exclusions?.hasPatterns
+          )
+            throw new Error("Kilo read exclusions changed. Relaunch Kilo.");
+          return current;
+        };
+        const exclusions = checkExclusions();
+        if (config.permission_origins?.read !== undefined)
+          throw new Error("Unexpected source of Kilo read exclusion policy");
+        const read = promptedReadPolicy(migratedRead, exclusions.hasPatterns);
+        const globalPolicy = { ...scopedPermissions, read };
+        const permission = { read, glob: "ask", grep: "ask" };
+        const expected = JSON.stringify([globalPolicy, permission, permission]);
         const baseURL = `${validateRouterOrigin(settings.origin)}/v1`;
         const endpoint = `${baseURL}/chat/completions`;
         const inference = await (inferenceKey ??= readKey());
@@ -429,12 +541,29 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
               "Request does not match the explicitly selected reasoning effort.",
             );
           const headers = new Headers(init.headers);
-          const interactive = headers.get(localPurpose) === "interactive";
+          const kind = headers.get(localPurpose);
           headers.delete(localPurpose);
           if (!bindingsAreCurrent())
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
+          // Kilo can reload config without rerunning the config hook. Recheck
+          // the live native policy before allowing any prompt to leave Kilo.
+          checkExclusions();
+          const deadline = AbortSignal.timeout(3500);
+          const { data: active } = await context.client.config.get({
+            signal: init.signal
+              ? AbortSignal.any([init.signal, deadline])
+              : deadline,
+          });
+          if (
+            JSON.stringify([
+              active?.permission,
+              active?.agent?.plan?.permission,
+              active?.agent?.ask?.permission,
+            ]) !== expected
+          )
+            throw new Error("Kilo read policy changed. Relaunch Kilo.");
           await requireLogicalModel(
             baseURL,
             settings.model,
@@ -483,13 +612,8 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             headers,
             redirect: "error",
           });
-          if (!interactive) return response;
-          // A current tool result is at the end of the wire prompt. Earlier
-          // turns can contain tool results too; don't use them as attribution.
-          const kind =
-            request.messages?.at(-1)?.role === "tool"
-              ? "tool_continuation"
-              : "interactive";
+          if (kind !== "interactive" && kind !== "tool_continuation")
+            return response;
           return captureResponse(response, (id) => record(id, kind));
         };
         const record = (id: string, kind: RequestKind) => {
@@ -506,6 +630,14 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         };
         // Kilo can continue after a failed config hook. Publish the only
         // allowed provider atomically, after both guards are installed.
+        config.permission = globalPolicy;
+        // Kilo reapplies global denies in Plan and Ask. Reapply the same
+        // ordered native read policy, not a new unconditional read ask.
+        config.agent = {
+          plan: { permission },
+          ask: { permission },
+          title: { disable: true },
+        };
         (config.provider ??= {})[providerId] = {
           npm: "@ai-sdk/openai-compatible",
           name: "Creatidy Console / Scarcity Router",
