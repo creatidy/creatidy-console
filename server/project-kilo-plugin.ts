@@ -269,14 +269,18 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         mcp?: unknown;
         agent?: unknown;
         command?: unknown;
+        instructions?: unknown;
+        instruction_origins?: unknown;
         provider?: Record<string, unknown>;
       }) {
+        if (config.provider) delete config.provider[providerId];
         // The pinned CLI also imports legacy workspace settings before its
-        // project-config guard. Do not expose migrated agents or commands here.
+        // project-config guard, including rules that bypass prompted reads.
         config.mcp = {};
         config.agent = {};
         config.command = {};
-        if (config.provider) delete config.provider[providerId];
+        config.instructions = [];
+        delete config.instruction_origins;
         const input = process.env.CONSOLE_KILO_INPUT;
         if (!input || !isAbsolute(input))
           throw new Error("Missing local launch");

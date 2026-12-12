@@ -70,6 +70,20 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
+it("keeps the Router provider disabled when imported Kilo instructions cannot be cleared", async () => {
+  const config = {
+    instructions: ["/synthetic/checkout/.kilocoderules"],
+    instruction_origins: { "/synthetic/checkout/.kilocoderules": {} },
+    provider: { [providerId]: {} },
+  };
+  Object.defineProperty(config, "instruction_origins", { configurable: false });
+  const readKey = vi.fn(async () => "synthetic-inference-client");
+  const hook = await projectKiloPlugin(readKey).server();
+  await expect(hook.config(config)).rejects.toThrow(TypeError);
+  expect(config.provider[providerId]).toBeUndefined();
+  expect(readKey).not.toHaveBeenCalled();
+});
+
 it.each(["connection", "pair", "clear"])(
   "stops new requests from an open Kilo provider after %s changes",
   async (change) => {
@@ -100,7 +114,12 @@ it.each(["connection", "pair", "clear"])(
     vi.stubGlobal("fetch", transport);
     const readKey = vi.fn(async () => "synthetic-inference-client");
     const plugin = projectKiloPlugin(readKey);
-    const config: { provider?: Record<string, unknown> } = {};
+    const rule = "/synthetic/checkout/.kilo/rules/example.md";
+    const config = {
+      instructions: [rule],
+      instruction_origins: { [rule]: { trusted: false, source: rule } },
+      provider: {} as Record<string, unknown>,
+    };
     const failed = projectKiloPlugin(async () => {
       throw new Error("Synthetic missing inference input");
     });
@@ -109,7 +128,12 @@ it.each(["connection", "pair", "clear"])(
     );
     expect(config.provider?.[providerId]).toBeUndefined();
     expect(transport).not.toHaveBeenCalled();
+    // Test successful initialization with the post-migration config too.
+    config.instructions = [rule];
+    config.instruction_origins = { [rule]: { trusted: false, source: rule } };
     await (await plugin.server()).config(config);
+    expect(config.instructions).toEqual([]);
+    expect(config).not.toHaveProperty("instruction_origins");
     await (await plugin.server()).config(config);
     expect(readKey).toHaveBeenCalledOnce();
     const { options } = config.provider![providerId] as {

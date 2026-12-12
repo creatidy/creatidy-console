@@ -145,8 +145,9 @@ changes require a new check. A startup attempt without a response does not
 replace earlier evidence. The launch uses Kilo's normal terminal interface with
 an isolated profile and local provider plugin, no other provider and no project
 MCP; it is not an OS sandbox. This profile permits prompted read/search tools,
-not shell or editor tools. Telemetry and sharing are disabled. Managed Kilo
-config and legacy workspace MCP configuration are refused. Use
+not shell or editor tools. Migrated workspace rules are not included in the
+automatic prompt. Telemetry and sharing are disabled. Managed Kilo config and
+legacy workspace MCP configuration are refused. Use
 `npm run kilo:project -- clear` to remove the locally stored pair. A cleared or
 replaced connection or key pair blocks new requests in open Console-launched
 Kilo sessions. This does not cancel requests already sent or revoke Router
