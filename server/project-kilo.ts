@@ -31,10 +31,9 @@ import { readRouterConfig, validObserverCredential } from "./router-config.ts";
 import {
   PrivateJsonPersistenceUncertain,
   privateFileRevision,
-  projectReadExclusions,
   replaceDurablePrivateJson,
   replacePrivateJson,
-} from "./project-kilo-files.ts";
+} from "./project-launch-files.ts";
 import {
   providerId,
   scopedPermissions,
@@ -51,7 +50,10 @@ import {
 } from "./project-execution.ts";
 
 const newId = () => randomBytes(16).toString("hex");
-const approvedKilo = "7.8.40";
+// Qualified native releases for this adapter, not a requirement of the
+// project profile or Router observation contracts.
+const supportedKilo = new Set(["7.8.40", "7.8.32"]);
+const releaseList = [...supportedKilo].join(", ");
 const installedKilo = ["/usr/local/bin/kilo", "/usr/bin/kilo"] as const;
 const safePath = "/usr/local/bin:/usr/bin:/bin";
 const localEnv = { PATH: safePath, LANG: "C.UTF-8" };
@@ -111,7 +113,7 @@ function* nativeKiloCandidates(
       yield nativeKiloExecutable(override, false);
     } catch {
       throw new LaunchRefused(
-        `Set CONSOLE_KILO_BINARY to the absolute path of the trusted native Kilo ${approvedKilo} Linux executable, not an npm shim or script.`,
+        `Set CONSOLE_KILO_BINARY to a trusted native Kilo Linux executable (${releaseList}), not an npm shim or script. Use an absolute path.`,
       );
     }
     return;
@@ -538,7 +540,7 @@ export async function projectKiloCommand(
           encoding: "utf8",
           stdio: ["ignore", "pipe", "ignore"],
         }).trim();
-        if (version === approvedKilo) {
+        if (supportedKilo.has(version)) {
           executable = candidate;
           break;
         }
@@ -549,17 +551,9 @@ export async function projectKiloCommand(
     if (!executable)
       throw new LaunchRefused(
         override === undefined
-          ? `Install native Kilo CLI ${approvedKilo} as a direct, root-owned executable at ${installedKilo.join(" or ")}, or set CONSOLE_KILO_BINARY to a trusted absolute path.`
-          : `CONSOLE_KILO_BINARY must point to a trusted native Kilo CLI ${approvedKilo} executable.`,
+          ? `Install native Kilo CLI (${releaseList}) as a direct, root-owned executable at ${installedKilo.join(" or ")}, or set CONSOLE_KILO_BINARY to a trusted absolute path.`
+          : `Install native Kilo CLI (${releaseList}) and set CONSOLE_KILO_BINARY to its trusted absolute path.`,
       );
-    let exclusions;
-    try {
-      exclusions = projectReadExclusions(workspace);
-    } catch {
-      throw new LaunchRefused(
-        "Cannot verify the checkout's Kilo read exclusions.",
-      );
-    }
     const id = newId();
     const run = runDirectory(directory, id);
     settleProjectLaunch(directory, db);
@@ -594,7 +588,6 @@ export async function projectKiloCommand(
       mkdirSync(run, { mode: 0o700 });
       replacePrivateJson(input, {
         workspace,
-        exclusions,
         origin: keys.origin,
         model: profile.model,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),

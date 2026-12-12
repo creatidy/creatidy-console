@@ -19,12 +19,12 @@ import {
   completionExtractor,
   projectKiloPlugin,
   providerId,
+  scopedPermissions,
 } from "../server/project-kilo-plugin.ts";
 import {
   privateFileRevision,
-  projectReadExclusions,
   replacePrivateJson,
-} from "../server/project-kilo-files.ts";
+} from "../server/project-launch-files.ts";
 import {
   credentialsPath,
   inspectProjectExecution,
@@ -79,70 +79,24 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
-it.each([
-  [
-    true,
-    7,
-    "(Output capped at 50 KB. Showing lines 5-6. Use offset=7 to continue.)",
-  ],
-  [true, 8, "(Showing lines 5-6 of 8. Use offset=7 to continue.)"],
-  [false, 6, "(End of file - total 6 lines)"],
-])(
-  "keeps the exact native read when truncated=%s and scanned count=%i",
-  async (truncated, totalLines, footer) => {
-    const hook = await projectKiloPlugin().server();
-    const output = `<path>/synthetic/sample.txt</path>\n<type>file</type>\n<content>\n5: approved text\n6: literal </content> is still part of the read\n\n${footer}\n</content>`;
-    const read = {
-      title: "sample.txt",
-      output: `${output}\n\n<system-reminder>\nSynthetic contextual instructions.\n</system-reminder>`,
-      metadata: {
-        loaded: ["/synthetic/other-file"],
-        display: {
-          type: "file",
-          path: "/synthetic/sample.txt",
-          text: "approved text\nliteral </content> is still part of the read",
-          lineStart: 5,
-          lineEnd: 6,
-          totalLines,
-          truncated,
-        },
-      },
-    };
-    const unknown = { ...read, output: "Unknown native file output" };
-    await hook["tool.execute.after"]({ tool: "read" }, unknown);
-    expect(unknown.output).toBe("Could not isolate the approved read result.");
-    await hook["tool.execute.after"]({ tool: "read" }, read);
-    expect(read.output).toBe(output);
-    expect(read.metadata.loaded).toEqual([]);
-    await hook["tool.execute.after"]({ tool: "read" }, read);
-    expect(read.output).toBe(output);
-  },
-);
-
-it("keeps approved binary reads and withholds unknown native results", async () => {
+it("only permits the native question at the tool execution boundary", async () => {
   const hook = await projectKiloPlugin().server();
-  const binary = {
-    title: "sample.pdf",
-    output: "PDF read successfully",
-    metadata: { loaded: ["/synthetic/other-file"] },
-    attachments: [
-      {
-        type: "file",
-        mime: "application/pdf",
-        url: "data:application/pdf;base64,ABC",
-      },
-    ],
-  };
-  await hook["tool.execute.after"]({ tool: "read" }, binary);
-  expect(binary.metadata.loaded).toEqual([]);
-  expect(binary.attachments).toHaveLength(1);
-  const unknown = { ...binary, output: "unknown native shape", metadata: {} };
-  await hook["tool.execute.after"]({ tool: "read" }, unknown);
-  expect(unknown).toEqual({
-    title: "Read result withheld",
-    output: "Could not isolate the approved read result.",
-    metadata: {},
-  });
+  await expect(
+    hook["tool.execute.before"]({ tool: "question" }),
+  ).resolves.toBeUndefined();
+  for (const tool of [
+    "read",
+    "glob",
+    "grep",
+    "edit",
+    "bash",
+    "task",
+    "other",
+  ]) {
+    await expect(hook["tool.execute.before"]({ tool })).rejects.toThrow(
+      "Tool unavailable",
+    );
+  }
 });
 
 it("keeps the Router provider disabled when imported Kilo instructions cannot be cleared", async () => {
@@ -159,11 +113,9 @@ it("keeps the Router provider disabled when imported Kilo instructions cannot be
   expect(readKey).not.toHaveBeenCalled();
 });
 
-it("keeps the complete native read policy ordered in each offered mode", async () => {
+it("replaces imported workspace grants with the question-only policy", async () => {
   const root = mkdtempSync(join(tmpdir(), "console-project-read-policy-"));
   directories.push(root);
-  const file = join(root, ".kilocodeignore");
-  writeFileSync(file, "*\nfixture/*\n!fixture/sample.txt\n");
   const origin = "http://127.0.0.1:9321";
   const connection = join(root, "router.json");
   const pair = credentialsPath(root);
@@ -172,7 +124,6 @@ it("keeps the complete native read policy ordered in each offered mode", async (
   replacePrivateJson(pair, {});
   replacePrivateJson(input, {
     workspace: root,
-    exclusions: projectReadExclusions(root),
     origin,
     model: "exact-model",
     receipt: join(root, "ids.json"),
@@ -180,16 +131,8 @@ it("keeps the complete native read policy ordered in each offered mode", async (
     pair: { path: pair, revision: privateFileRevision(pair) },
   });
   vi.stubEnv("CONSOLE_KILO_INPUT", input);
-  const unavailable = { provider: { [providerId]: {} } };
   const readKey = vi.fn(async () => "synthetic-inference-client");
   const plugin = projectKiloPlugin(readKey);
-  await expect(
-    (await plugin.server(nativeContext(root, () => unavailable))).config(
-      unavailable,
-    ),
-  ).rejects.toThrow("Unavailable native Kilo read exclusion policy");
-  expect(unavailable.provider[providerId]).toBeUndefined();
-  expect(readKey).not.toHaveBeenCalled();
 
   const config = {
     permission: {
@@ -197,33 +140,15 @@ it("keeps the complete native read policy ordered in each offered mode", async (
       "*": "deny",
       edit: "deny",
     } as Record<string, unknown>,
+    permission_origins: { read: "imported" },
   };
   const hook = await plugin.server(nativeContext(root, () => config));
   await hook.config(config);
-  const expected = [
-    ["*", "deny"],
-    ["fixture/*", "deny"],
-    ["fixture/sample.txt", "ask"],
-  ];
   expect(Object.keys(config.permission)[0]).toBe("*");
-  expect(Object.entries(config.permission.read as object)).toEqual(expected);
-  expect(config.permission.edit).toBe("deny");
-  expect(config.permission.external_directory).toBe("deny");
-  expect(config.permission.grep).toBe("deny");
-  expect(config.permission.glob).toBe("ask");
-  expect(config).toHaveProperty(
-    "agent.plan.permission.read",
-    Object.fromEntries(expected),
-  );
-  expect(config).toHaveProperty(
-    "agent.ask.permission.read",
-    Object.fromEntries(expected),
-  );
-  writeFileSync(file, "# Changed during startup\n");
-  await expect(hook.config(config)).rejects.toThrow(
-    "Kilo read exclusions changed",
-  );
-  expect(config).not.toHaveProperty(`provider.${providerId}`);
+  expect(config.permission).toEqual(scopedPermissions);
+  expect(config).not.toHaveProperty("permission_origins");
+  expect(config).toHaveProperty("agent.plan.permission", scopedPermissions);
+  expect(config).toHaveProperty("agent.ask.permission", scopedPermissions);
 });
 
 it.each(["connection", "pair", "clear"])(
@@ -239,7 +164,6 @@ it.each(["connection", "pair", "clear"])(
     replacePrivateJson(pair, { fixture: true });
     replacePrivateJson(input, {
       workspace: root,
-      exclusions: projectReadExclusions(root),
       origin,
       model: "exact-model",
       receipt: join(root, "ids.json"),
@@ -280,8 +204,8 @@ it.each(["connection", "pair", "clear"])(
     expect(config.instructions).toEqual([]);
     expect(config).not.toHaveProperty("instruction_origins");
     expect(config).toHaveProperty("agent", {
-      plan: { permission: { read: { "*": "ask" }, glob: "ask", grep: "deny" } },
-      ask: { permission: { read: { "*": "ask" }, glob: "ask", grep: "deny" } },
+      plan: { permission: scopedPermissions },
+      ask: { permission: scopedPermissions },
       title: { disable: true },
     });
     await (await plugin.server(context)).config(config);
@@ -352,7 +276,6 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   replacePrivateJson(pair, {});
   const manifest = {
     workspace: root,
-    exclusions: projectReadExclusions(root),
     origin,
     model: "gpt-5-synthetic",
     receipt,
@@ -485,6 +408,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     headers: HeadersInit,
     role: string,
     wireEffort?: string,
+    tool = "question",
   ) => {
     // Model the pinned Kilo transform's default and SDK's option mapping.
     const params = {
@@ -503,6 +427,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
       body: JSON.stringify({
         model: manifest.model,
         stream: true,
+        tools: [{ type: "function", function: { name: tool } }],
         reasoning_effort: wireEffort ?? params.options.reasoningEffort,
         messages: [
           {
@@ -528,7 +453,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
                 type: "function",
                 id: "call_synthetic",
                 function: {
-                  name: "read",
+                  name: "question",
                   arguments: '{"cache_control":"literal"}',
                 },
                 cache_control: { type: "ephemeral" },
@@ -552,6 +477,9 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   );
   expect(streams).toHaveLength(0);
   shadowed = false;
+  await expect(send(user.headers, "user", undefined, "read")).rejects.toThrow(
+    "Unsupported tools",
+  );
   await expect(send(user.headers, "user")).rejects.toThrow(
     "values advertised by Router: high",
   );
@@ -570,7 +498,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   efforts = ["high"];
   live = { ...config, permission: { read: "deny" } };
   await expect(send(user.headers, "user")).rejects.toThrow(
-    "Kilo read policy changed",
+    "Kilo tool policy changed",
   );
   expect(streams).toHaveLength(0);
   live = config;
@@ -588,6 +516,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   expect(requests[2]).toEqual({
     model: manifest.model,
     stream: true,
+    tools: [{ type: "function", function: { name: "question" } }],
     reasoning_effort: "high",
     messages: [
       { role: "system", content: "system" },
@@ -600,7 +529,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
             type: "function",
             id: "call_synthetic",
             function: {
-              name: "read",
+              name: "question",
               arguments: '{"cache_control":"literal"}',
             },
           },
@@ -648,18 +577,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     });
     return { open, ready };
   };
-  for (const [change, error] of [
-    [
-      () => {
-        live = { ...config, permission: { read: "deny" } };
-      },
-      "Kilo read policy changed",
-    ],
-    [
-      () => writeFileSync(join(root, ".kilocodeignore"), "fixture.txt\n"),
-      "Kilo read exclusions changed",
-    ],
-  ] as const) {
+  for (const change of ["policy", "credential"] as const) {
     live = config;
     const entered = gate();
     const release = gate();
@@ -668,10 +586,16 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
       return release.ready;
     };
     const request = send(continuedHeaders.headers, "tool");
-    const rejected = expect(request).rejects.toThrow(error);
+    const rejected = expect(request).rejects.toThrow(
+      change === "policy"
+        ? "Kilo tool policy changed"
+        : "Project Router connection or keys changed",
+    );
     await Promise.race([entered.ready, request]);
     try {
-      change();
+      if (change === "policy")
+        live = { ...config, permission: { read: "allow" } };
+      else replacePrivateJson(pair, { rotated: true });
     } finally {
       release.open();
     }
@@ -1240,9 +1164,7 @@ try { await projectKiloCommand(() => [${JSON.stringify(stub)}]); } catch (error)
   expect(shim.status).toBe(1);
   expect(shim.stderr).toContain("not an npm shim or script");
   expect(existsSync(touched)).toBe(false);
-  expect(launch(sibling, root).stderr).toContain(
-    "Install native Kilo CLI 7.8.40",
-  );
+  expect(launch(sibling, root).stderr).toContain("Install native Kilo CLI");
   expect(existsSync(touched)).toBe(true);
 
   const original = "d".repeat(32);
@@ -1339,7 +1261,7 @@ const fs = require('node:fs');
 if (process.argv[2] === '--version') { console.log('7.8.40'); process.exit(0); }
 const manifest = process.env.CONSOLE_KILO_INPUT;
 const permissions = JSON.parse(process.env.KILO_CONFIG_CONTENT).permission;
-if (permissions.grep !== 'deny' || permissions.glob !== 'ask' || permissions['*'] !== 'deny') process.exit(9);
+ if (permissions.question !== 'allow' || permissions.read !== 'deny' || permissions.grep !== 'deny' || permissions.glob !== 'deny' || permissions['*'] !== 'deny') process.exit(9);
 const contents = fs.readFileSync(manifest, 'utf8');
 const file = JSON.parse(contents).receipt;
 const expected = 'synthetic-inference-client';
@@ -1410,9 +1332,7 @@ console.log('child waiting', process.pid);
       writeFileSync(stub, '#!/bin/sh\nprintf "test-stub\\n"\n', {
         mode: 0o700,
       });
-      expect(launch(sibling, root).stderr).toContain(
-        "Install native Kilo CLI 7.8.40",
-      );
+      expect(launch(sibling, root).stderr).toContain("Install native Kilo CLI");
       const abandonedStage = `${credentialsPath(sibling)}.01234567-abcd-4567-89ab-0123456789ab.tmp`;
       const unrelated = join(sibling, "unrelated.tmp");
       writeFileSync(abandonedStage, "synthetic interrupted pair", {

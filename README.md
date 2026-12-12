@@ -96,18 +96,19 @@ copied.
 ## Launch a Saved Development Project
 
 Use a trusted Linux or WSL2 checkout with util-linux `flock`. Install the direct
-native Kilo CLI 7.8.40 from the trusted release at `/usr/local/bin/kilo` or
-`/usr/bin/kilo`, checked in that order. The executable and its parent
-directories must be root-owned and not group- or world-writable; symlinks and
-npm shims are not used for discovery. An optional `CONSOLE_KILO_BINARY` override
-accepts a trusted absolute path to the native executable. Only one launch can be
-active per Console state directory. Set up the local Console owner, configure
-the loopback Router observer in Console, and save the repository and exact
-logical Router model under **Development project**. The checkout must already
-exist and have the selected repository as its Forgejo `origin`, declared
-directly in the repository's Git config. The isolated Git check ignores system
-and user config and rejects checkout-local includes, URL rewrites, and
-per-worktree config. No Forgejo token or cloning is required for launch.
+native Kilo CLI from a qualified release (7.8.40 or 7.8.32) at
+`/usr/local/bin/kilo` or `/usr/bin/kilo`, checked in that order. The executable
+and its parent directories must be root-owned and not group- or world-writable;
+symlinks and npm shims are not used for discovery. An optional
+`CONSOLE_KILO_BINARY` override accepts a trusted absolute path to the native
+executable. Only one launch can be active per Console state directory. Set up
+the local Console owner, configure the loopback Router observer in Console, and
+save the repository and exact logical Router model under **Development
+project**. The checkout must already exist and have the selected repository as
+its Forgejo `origin`, declared directly in the repository's Git config. The
+isolated Git check ignores system and user config and rejects checkout-local
+includes, URL rewrites, and per-worktree config. No Forgejo token or cloning is
+required for launch.
 
 At the Router, issue a dedicated inference client with
 `authorization.inference_only: true` and a restriction to the intended model or
@@ -146,11 +147,12 @@ snapshot of the newest launch with captured responses at check time; later
 changes require a new check. A startup attempt without a response does not
 replace earlier evidence. The launch uses Kilo's normal terminal interface with
 an isolated profile and local provider plugin, no other provider and no project
-MCP; it is not an OS sandbox. This profile permits prompted file reads and
-filename globbing, not content search (`grep`), shell or editor tools. Migrated
-workspace rules are not included in the automatic prompt. Telemetry and sharing
-are disabled. Managed Kilo config and legacy workspace MCP configuration are
-refused. Use `npm run kilo:project -- clear` to remove the locally stored pair.
-A cleared or replaced connection or key pair blocks new requests in open
+MCP; it is not an OS sandbox. This profile enables only the native `question`
+tool. An answer completes one pending question and grants no future tool or
+workspace permission. File reads, search, shell and editor tools are disabled.
+Migrated workspace rules are not included in the automatic prompt. Telemetry and
+sharing are disabled. Managed Kilo config and legacy workspace MCP configuration
+are refused. Use `npm run kilo:project -- clear` to remove the locally stored
+pair. A cleared or replaced connection or key pair blocks new requests in open
 Console-launched Kilo sessions. This does not cancel requests already sent or
 revoke Router grants. Revoke both grants at Router when no longer needed.

@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { fileRevision } from "./project-kilo-files.ts";
+import { fileRevision } from "./project-launch-files.ts";
 
 export interface RouterConfig {
   origin: string;

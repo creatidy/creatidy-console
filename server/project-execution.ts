@@ -7,7 +7,7 @@ import {
   type RequestKind,
   readCompletionIds,
   readPrivateJson,
-} from "./project-kilo-files.ts";
+} from "./project-launch-files.ts";
 import { type ProjectProfile, readProjectProfile } from "./project-profile.ts";
 import {
   readRouterConfig,

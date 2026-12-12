@@ -62,26 +62,30 @@ rewrites, or per-worktree config. It does not use or change global Kilo
 configuration or attach to a daemon. The Router remains responsible for model
 availability, admission and enforcing the inference-only client grant.
 
-The supported version is the direct Linux executable of
-[Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
-not the npm shim. Default discovery checks the direct root-owned executables at
-`/usr/local/bin/kilo` and `/usr/bin/kilo` in that order, rejecting symlinks and
-group- or world-writable files and parent directories. The optional trusted
-absolute `CONSOLE_KILO_BINARY` override still requires the native binary and
-exact version. The launcher passes the inference key over a bounded anonymous
-descriptor, not in command arguments, process environment or launch files.
-Abrupt process termination can leave temporary session data, but the launch
-manifest stores no credentials. The local provider plugin uses its documented
+This is one adapter for the project profile, not a property of the saved profile
+or of Router observation. Use the direct Linux executable of a qualified
+release, not the npm shim:
+[Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40) or
+[7.8.32](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.32). Default
+discovery checks the direct root-owned executables at `/usr/local/bin/kilo` and
+`/usr/bin/kilo` in that order, rejecting symlinks and group- or world-writable
+files and parent directories. The optional trusted absolute
+`CONSOLE_KILO_BINARY` override still requires the native binary and an
+explicitly qualified version. The launcher passes the inference key over a
+bounded anonymous descriptor, not in command arguments, process environment or
+launch files. Abrupt process termination can leave temporary session data, but
+the launch manifest stores no credentials. The local provider plugin uses its
+documented
 [configuration and chat hooks](https://github.com/Kilo-Org/kilocode/blob/c0b44ac0b63b4c8354db3b36ac0ed19a552ccc56/packages/kilo-docs/pages/automate/extending/plugins.md)
 and the bundled OpenAI-compatible provider. Before publishing that provider the
 hook discards the instruction list and its provenance: the pinned CLI can import
-legacy workspace rules before its project-config guard. Native read exclusions
-remain denied; other native reads and filename globbing still ask for approval
-in the offered modes. Content search (`grep`) is disabled. If Kilo attaches
-contextual instructions to a read, the integration discards them before the
-result is stored or sent, retaining the approved file content. It does not
-impose Kilo's fallback output ceiling on a model with no configured limit.
-Before each completion it uses the inference key for `GET /v1/models` and
+legacy workspace rules before its project-config guard. The scoped profile
+replaces imported grants and only permits Kilo's native `question` tool. A reply
+resolves one question, not a permission rule. File reads, search, shell and
+editing are disabled across the scoped modes. This tool scope is an adapter
+contract, not an operating-system sandbox or a claim about other harnesses. It
+does not impose Kilo's fallback output ceiling on a model with no configured
+limit. Before each completion it uses the inference key for `GET /v1/models` and
 requires the exact ID to be listed as a logical model, not an alias. If Router
 advertises reasoning efforts, the operator must provide one explicitly with
 `--reasoning-effort VALUE` at launch. The plugin checks it against each
@@ -93,9 +97,9 @@ only the last eight distinct finish-bearing interactive response IDs and their
 bounded request kind on a completed Router stream. Ancillary title requests are
 not execution evidence for the interactive turn. Tool calls and their
 continuations have distinct IDs. The request kind follows Kilo's current turn,
-not the last serialized role, which can represent a tool attachment. An ID is
-not a receipt of execution by itself. Neither prompts, replies, nor Kilo session
-exports are copied into Console state.
+not an inference from the last serialized message role. An ID is not a receipt
+of execution by itself. Neither prompts, replies, nor Kilo session exports are
+copied into Console state.
 
 The local authenticated `POST /api/project-execution` takes no input and does
 not run inference. On explicit **Check latest launch**, Console uses a separate

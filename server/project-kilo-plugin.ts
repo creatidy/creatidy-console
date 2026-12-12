@@ -4,13 +4,12 @@ import { validateRouterOrigin } from "./router-config.ts";
 import {
   completionId,
   privateFileRevision,
-  projectReadExclusions,
   readCompletionIds,
   readPrivateJson,
   receiptLimit,
   replacePrivateJson,
-} from "./project-kilo-files.ts";
-import type { RequestKind } from "./project-kilo-files.ts";
+  type RequestKind,
+} from "./project-launch-files.ts";
 
 export const providerId = "console-sr";
 export const validReasoningEffort = (value: unknown): value is string =>
@@ -141,8 +140,11 @@ type NativeContext = {
 
 export const scopedPermissions = {
   "*": "deny",
-  glob: "ask",
+  question: "allow",
+  read: "deny",
+  glob: "deny",
   grep: "deny",
+  bash: "deny",
   edit: "deny",
   external_directory: "deny",
 } as const;
@@ -162,26 +164,6 @@ function policySnapshot(config?: NativeConfig) {
             .map((key) => [key, policy[key]])
         : null,
     ),
-  );
-}
-
-function promptedReadPolicy(migrated: unknown, hasPatterns: boolean) {
-  if (migrated === undefined && !hasPatterns) return { "*": "ask" };
-  if (
-    !migrated ||
-    typeof migrated !== "object" ||
-    Array.isArray(migrated) ||
-    !Object.hasOwn(migrated, "*")
-  )
-    throw new Error("Unavailable native Kilo read exclusion policy");
-  // Keep the native last-match ordering, including negations, but never
-  // carry an imported automatic allow into the scoped profile.
-  return Object.fromEntries(
-    Object.entries(migrated).map(([pattern, action]) => {
-      if (action !== "allow" && action !== "ask" && action !== "deny")
-        throw new Error("Invalid native Kilo read exclusion policy");
-      return [pattern, action === "deny" ? "deny" : "ask"];
-    }),
   );
 }
 
@@ -353,88 +335,9 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           );
         }
       },
-      "tool.execute.after": async (
-        input: { tool: string },
-        result: {
-          title: string;
-          output: string;
-          metadata?: {
-            loaded?: unknown;
-            display?: {
-              type: string;
-              path?: string;
-              text?: string;
-              lineStart?: number;
-              lineEnd?: number;
-              totalLines?: number;
-              truncated?: boolean;
-            };
-          };
-          attachments?: unknown;
-        },
-      ) => {
-        if (input.tool !== "read") return;
-        const { loaded, display } = result.metadata ?? {};
-        if (Array.isArray(loaded) && loaded.length === 0) return;
-        // Anchor the native footer after all approved numbered lines, not at
-        // a delimiter that can also occur in those lines or the attachment.
-        if (
-          Array.isArray(loaded) &&
-          display?.type === "file" &&
-          typeof display.text === "string" &&
-          typeof display.path === "string" &&
-          typeof display.lineStart === "number" &&
-          typeof display.lineEnd === "number" &&
-          typeof display.totalLines === "number"
-        ) {
-          const { path, text, lineStart, lineEnd, totalLines, truncated } =
-            display;
-          const prefix = [
-            `<path>${path}</path>`,
-            "<type>file</type>",
-            "<content>",
-            lineEnd < lineStart
-              ? ""
-              : text
-                  .split("\n")
-                  .map((line, i) => `${lineStart + i}: ${line}`)
-                  .join("\n"),
-          ].join("\n");
-          const range = `Showing lines ${lineStart}-${lineEnd}`;
-          const next = `Use offset=${lineEnd + 1} to continue.`;
-          const footers = truncated
-            ? [
-                `(Output capped at 50 KB. ${range}. ${next})`,
-                `(${range} of ${totalLines}. ${next})`,
-              ]
-            : [`(End of file - total ${totalLines} lines)`];
-          for (const footer of footers) {
-            const end = `${prefix}\n\n${footer}\n</content>`;
-            if (
-              result.output.startsWith(`${end}\n\n<system-reminder>\n`) &&
-              result.output.endsWith("\n</system-reminder>")
-            ) {
-              result.output = result.output.slice(0, end.length);
-              result.metadata!.loaded = [];
-              return;
-            }
-          }
-        }
-        // The pinned binary read has no contextual text, only approved bytes.
-        if (
-          Array.isArray(loaded) &&
-          (result.output === "Image read successfully" ||
-            result.output === "PDF read successfully") &&
-          Array.isArray(result.attachments) &&
-          result.attachments.length === 1
-        ) {
-          result.metadata!.loaded = [];
-          return;
-        }
-        result.title = "Read result withheld";
-        result.output = "Could not isolate the approved read result.";
-        result.metadata = {};
-        delete result.attachments;
+      "tool.execute.before": async (input: { tool: string }) => {
+        if (input.tool !== "question")
+          throw new Error("Tool unavailable in the scoped Kilo profile.");
       },
       "chat.params": async (
         input: Invocation,
@@ -471,15 +374,12 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         instruction_origins?: unknown;
         provider?: Record<string, unknown>;
         permission?: Record<string, unknown>;
-        permission_origins?: { read?: unknown };
+        permission_origins?: unknown;
       }) {
         if (config.provider) delete config.provider[providerId];
-        const migratedRead = config.permission?.read;
-        // Keep the wildcard first even if the native migration inserted read
-        // before it. Until verification succeeds, no read override is active.
-        config.permission = scopedPermissions;
-        // The pinned CLI also imports legacy workspace settings before its
-        // project-config guard, including rules that bypass prompted reads.
+        // Replace imported permissions and imports rather than merging.
+        config.permission = { "*": "deny" };
+        delete config.permission_origins;
         config.mcp = {};
         // Kilo's deferred title may reuse approved tool output as input.
         config.agent = { title: { disable: true } };
@@ -491,7 +391,6 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           throw new Error("Missing local launch");
         const settings = readPrivateJson(input) as {
           workspace: string;
-          exclusions: ReturnType<typeof projectReadExclusions>;
           origin: string;
           model: string;
           reasoningEffort?: string;
@@ -525,22 +424,8 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           !bindingsAreCurrent()
         )
           throw new Error("Invalid saved Kilo launch");
-        const checkExclusions = () => {
-          const current = projectReadExclusions(settings.workspace);
-          if (
-            current.revision !== settings.exclusions?.revision ||
-            current.hasPatterns !== settings.exclusions?.hasPatterns
-          )
-            throw new Error("Kilo read exclusions changed. Relaunch Kilo.");
-          return current;
-        };
-        const exclusions = checkExclusions();
-        if (config.permission_origins?.read !== undefined)
-          throw new Error("Unexpected source of Kilo read exclusion policy");
-        const read = promptedReadPolicy(migratedRead, exclusions.hasPatterns);
-        const globalPolicy = { ...scopedPermissions, read };
-        const { glob, grep } = scopedPermissions;
-        const permission = { read, glob, grep };
+        const globalPolicy = { ...scopedPermissions };
+        const permission = { ...scopedPermissions };
         const agents = {
           plan: { permission },
           ask: { permission },
@@ -564,6 +449,21 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
           if (request.model !== settings.model || request.stream !== true)
             throw new Error("Request outside the selected Router model");
           if (
+            request.tools !== undefined &&
+            (!Array.isArray(request.tools) ||
+              request.tools.some(
+                (
+                  tool: {
+                    type?: unknown;
+                    function?: { name?: unknown };
+                  } | null,
+                ) =>
+                  tool?.type !== "function" ||
+                  tool.function?.name !== "question",
+              ))
+          )
+            throw new Error("Unsupported tools in the scoped Kilo profile.");
+          if (
             request.reasoning_effort !== undefined &&
             request.reasoning_effort !== settings.reasoningEffort
           )
@@ -577,7 +477,6 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
             );
-          checkExclusions();
           await requireLogicalModel(
             baseURL,
             settings.model,
@@ -631,8 +530,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
               : deadline,
           });
           if (policySnapshot(active) !== expected)
-            throw new Error("Kilo read policy changed. Relaunch Kilo.");
-          checkExclusions();
+            throw new Error("Kilo tool policy changed. Relaunch Kilo.");
           if (!bindingsAreCurrent())
             throw new Error(
               "Project Router connection or keys changed. Relaunch Kilo.",
@@ -657,8 +555,7 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         // Kilo can continue after a failed config hook. Publish the only
         // allowed provider atomically, after both guards are installed.
         config.permission = globalPolicy;
-        // Kilo reapplies global denies in Plan and Ask. Reapply the same
-        // ordered native read policy, not a new unconditional read ask.
+        // Plan and Ask hardening also sees the same explicit policy.
         config.agent = agents;
         (config.provider ??= {})[providerId] = {
           npm: "@ai-sdk/openai-compatible",
