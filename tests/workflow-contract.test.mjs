@@ -29,6 +29,11 @@ function eligibilityTransitions() {
   return rows;
 }
 
+// Offline examples required by #28, not an implementation of /loop.
+function consoleIssue(dependencies = [], evidence = "satisfied") {
+  return { repository: "Creatidy/creatidy-console", dependencies, evidence };
+}
+
 function traceDependency(issueId, records, visited = new Set()) {
   if (visited.has(issueId)) return { status: "UNVERIFIED" };
   const path = new Set(visited);
@@ -64,38 +69,16 @@ function queueOutcome(records) {
 describe("ported Model Intelligence workflow contract", () => {
   test("terminal checkpoints trace refreshed Console dependency evidence", () => {
     const records = new Map([
-      [
-        2,
-        {
-          repository: "Creatidy/creatidy-console",
-          dependencies: [],
-          evidence: "unmet",
-        },
-      ],
-      [
-        5,
-        {
-          repository: "Creatidy/creatidy-console",
-          dependencies: [2],
-          evidence: "satisfied",
-        },
-      ],
-      [
-        8,
-        {
-          repository: "Creatidy/creatidy-console",
-          dependencies: [5],
-          evidence: "satisfied",
-        },
-      ],
-      [
-        10,
-        {
-          repository: "Creatidy/creatidy-console",
-          dependencies: [],
-          evidence: "satisfied",
-        },
-      ],
+      [2, consoleIssue([], "unmet")],
+      [5, consoleIssue([2])],
+      [8, consoleIssue([5])],
+      [10, consoleIssue()],
+      [11, consoleIssue([12, 13])],
+      [12, consoleIssue([14])],
+      [13, consoleIssue([14])],
+      [14, consoleIssue()],
+      [15, consoleIssue([16])],
+      [16, consoleIssue([15])],
     ]);
     expect(traceDependency(8, records)).toEqual({
       status: "GATED",
@@ -103,44 +86,9 @@ describe("ported Model Intelligence workflow contract", () => {
     });
     expect(traceDependency(10, records)).toEqual({ status: "READY" });
 
-    records.set(2, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [],
-      evidence: "satisfied",
-    });
+    records.get(2).evidence = "satisfied";
     expect(traceDependency(8, records)).toEqual({ status: "READY" });
-
-    records.set(11, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [12, 13],
-      evidence: "satisfied",
-    });
-    records.set(12, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [14],
-      evidence: "satisfied",
-    });
-    records.set(13, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [14],
-      evidence: "satisfied",
-    });
-    records.set(14, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [],
-      evidence: "satisfied",
-    });
     expect(traceDependency(11, records)).toEqual({ status: "READY" });
-    records.set(15, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [16],
-      evidence: "satisfied",
-    });
-    records.set(16, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [15],
-      evidence: "satisfied",
-    });
     expect(traceDependency(15, records)).toEqual({ status: "UNVERIFIED" });
 
     records.get(2).available = false;
@@ -153,33 +101,15 @@ describe("ported Model Intelligence workflow contract", () => {
 
   test("unknown evidence cannot exhaust the repository-scoped queue", () => {
     const records = new Map([
-      [
-        2,
-        {
-          repository: "Creatidy/creatidy-console",
-          dependencies: [],
-          evidence: "unknown",
-        },
-      ],
-      [
-        5,
-        {
-          repository: "Creatidy/creatidy-console",
-          dependencies: [2],
-          evidence: "satisfied",
-        },
-      ],
+      [2, consoleIssue([], "unknown")],
+      [5, consoleIssue([2])],
       [99, { repository: "Other/other", dependencies: [], evidence: "unmet" }],
     ]);
     expect(queueOutcome(records)).toBe("RECOVER");
 
     records.get(2).evidence = "unmet";
     expect(queueOutcome(records)).toBe("QUEUE_EMPTY");
-    records.set(10, {
-      repository: "Creatidy/creatidy-console",
-      dependencies: [],
-      evidence: "satisfied",
-    });
+    records.set(10, consoleIssue());
     expect(queueOutcome(records)).toBe("ELIGIBLE");
     expect(text(".kilo/command/loop.md")).toContain(
       "Only a fully refreshed queue with no eligible issue and no `UNVERIFIED` candidate can yield `QUEUE_EMPTY`",

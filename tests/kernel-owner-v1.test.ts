@@ -259,9 +259,6 @@ describe("Kernel local owner v1 contract shapes", () => {
       proposal_digest: "a".repeat(64),
       scope_digest: "b".repeat(64),
     });
-    expect(classifyLocalOwnerResult(approve.request, receipt).kind).toBe(
-      "historical-receipt-shape",
-    );
     expect(classifyLocalOwnerResult(approve.request, receipt)).toEqual({
       kind: "historical-receipt-shape",
       action: "approve",
