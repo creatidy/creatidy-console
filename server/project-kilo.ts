@@ -27,6 +27,7 @@ import {
 import { providerId, validReasoningEffort } from "./project-kilo-plugin.ts";
 import {
   credentialsPath,
+  readProjectCredentialGeneration,
   readProjectCredentials,
   readProjectLaunch,
   runDirectory,
@@ -336,8 +337,12 @@ export async function projectKiloCommand(
   try {
     if (operation === "clear") {
       db.exec("BEGIN IMMEDIATE");
-      rmSync(credentialsPath(directory), { force: true });
       recoverCredentialStaging(directory);
+      // An empty slot needs a new generation too, so it fences pending input.
+      replacePrivateJson(credentialsPath(directory), {
+        revision: newId(),
+        cleared: true,
+      });
       db.exec("COMMIT");
       console.log(
         "Stored project Router keys removed. Revoke them at the Router to stop existing Kilo launches.",
@@ -351,6 +356,10 @@ export async function projectKiloCommand(
       );
     const connection =
       operation === "configure" ? readRouterConfig(directory) : null;
+    const credentialGeneration =
+      operation === "configure"
+        ? readProjectCredentialGeneration(directory)
+        : null;
     const checkout =
       workspace &&
       (await checkoutIdentity(workspace, profile.repository, readGit));
@@ -387,6 +396,10 @@ export async function projectKiloCommand(
       )
         throw new LaunchRefused(
           "Router connection changed. Verify the Router and configure its project keys again.",
+        );
+      if (readProjectCredentialGeneration(directory) !== credentialGeneration)
+        throw new LaunchRefused(
+          "Project Router keys changed while configuration was pending. Run configure again.",
         );
       if ([keys.inference, keys.observer].includes(router.credential))
         throw new LaunchRefused(

@@ -49,13 +49,15 @@ logical model, a single OpenAI-compatible provider and a dedicated inference
 client. The launcher requires Console state and its disposable home to be
 outside the real checkout. Key configuration also verifies the checkout and
 state path before accepting or storing credentials. A Router connection replaced
-or cleared while credentials are read is rejected, even at the same origin. The
-launcher revalidates the canonical directory identity and Git's resolved origin
-at handoff. Git uses a sanitized configuration scope: no system or user config,
-checkout-local includes, URL rewrites, or per-worktree config. It does not use
-or change global Kilo configuration or attach to a daemon. The Router remains
-responsible for model availability, admission and enforcing the inference-only
-client grant.
+or cleared while credentials are read is rejected, even at the same origin. A
+concurrent project-key replacement or clear likewise invalidates pending input.
+Clear leaves only a revision marker in the private file, even if the slot was
+already empty. The launcher revalidates the canonical directory identity and
+Git's resolved origin at handoff. Git uses a sanitized configuration scope: no
+system or user config, checkout-local includes, URL rewrites, or per-worktree
+config. It does not use or change global Kilo configuration or attach to a
+daemon. The Router remains responsible for model availability, admission and
+enforcing the inference-only client grant.
 
 The supported version is the direct Linux executable of
 [Kilo CLI 7.8.40](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),

@@ -27,6 +27,7 @@ import {
 import {
   credentialsPath,
   inspectProjectExecution,
+  readProjectCredentials,
   readProjectLaunch,
   runDirectory,
   settleProjectLaunch,
@@ -127,7 +128,8 @@ it.each(["connection", "pair", "clear"])(
     if (change === "connection")
       writeRouterConfig(root, origin, "synthetic-inventory-observer");
     if (change === "pair") replacePrivateJson(pair, { fixture: true });
-    if (change === "clear") rmSync(pair);
+    if (change === "clear")
+      replacePrivateJson(pair, { revision: "a".repeat(32), cleared: true });
     await expect(send()).rejects.toThrow(
       "Project Router connection or keys changed",
     );
@@ -503,6 +505,143 @@ it("looks up only captured launch IDs with a separate key, and never substitutes
   }
 });
 
+it.each(["clear populated", "clear empty", "replace"])(
+  "rejects pending credential input after %s",
+  async (change) => {
+    const root = mkdtempSync(join(tmpdir(), "console-project-credentials-"));
+    directories.push(root);
+    const workspace = join(root, "checkout");
+    const directory = join(root, "state");
+    mkdirSync(workspace, { mode: 0o700 });
+    mkdirSync(directory, { mode: 0o700 });
+    const env = {
+      PATH: "/usr/bin:/bin",
+      HOME: root,
+      TMPDIR: root,
+      CONSOLE_STATE_DIR: directory,
+    };
+    execFileSync("git", ["init", "-q"], { cwd: workspace, env });
+    execFileSync(
+      "git",
+      [
+        "remote",
+        "add",
+        "origin",
+        "https://forgejo.creatidy.com/example/project.git",
+      ],
+      { cwd: workspace, env },
+    );
+    const { db } = openState(directory);
+    try {
+      db.prepare(
+        "INSERT INTO owner (id,password_hash) VALUES (1,'synthetic')",
+      ).run();
+      db.prepare(
+        "INSERT INTO settings (name,value) VALUES ('project_profile_v1',?)",
+      ).run(
+        JSON.stringify({
+          revision: "a".repeat(32),
+          repository: "example/project",
+          model: "exact-model",
+        }),
+      );
+    } finally {
+      db.close();
+    }
+    writeRouterConfig(
+      directory,
+      "http://127.0.0.1:9321",
+      "synthetic-inventory-observer",
+    );
+    const source = new URL("../server/project-kilo.ts", import.meta.url);
+    const launcher = fileURLToPath(source);
+    const fixture = join(root, "pending-configure.mjs");
+    writeFileSync(
+      fixture,
+      `import { projectKiloCommand } from ${JSON.stringify(source.href)};
+const iterate = process.stdin[Symbol.asyncIterator];
+process.stdin[Symbol.asyncIterator] = function () {
+  process.send('waiting for credential input');
+  return iterate.call(this);
+};
+try { await projectKiloCommand(); } catch (error) { console.error(error.message); process.exitCode = 1; }
+finally { process.disconnect(); }
+`,
+    );
+    const run = (args: string[], input?: string) => {
+      const { status, stderr } = spawnSync(
+        process.execPath,
+        [launcher, ...args],
+        {
+          env,
+          input,
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      expect(status, stderr).toBe(0);
+    };
+    const clear = () => run(["clear"]);
+    const configure = (label: string) =>
+      run(
+        ["configure", workspace],
+        `synthetic-${label}-inference\nsynthetic-${label}-observer\n`,
+      );
+    if (change === "clear empty") clear();
+    else configure("initial");
+    const path = credentialsPath(directory);
+    const before = JSON.parse(readFileSync(path, "utf8"));
+    const pending = spawn(process.execPath, [fixture, "configure", workspace], {
+      env,
+      stdio: ["pipe", "ignore", "pipe", "ipc"],
+      timeout: 5000,
+    });
+    const closed = new Promise((done) => pending.once("close", done));
+    let failure = "";
+    pending.stderr!.on("data", (part) => {
+      failure += part.toString();
+    });
+    pending.stdin!.on("error", () => undefined);
+    try {
+      const waiting = new Promise((done) => {
+        pending.once("message", done);
+        pending.once("close", () => done(null));
+      });
+      expect(await waiting, failure).toBe("waiting for credential input");
+      if (change === "replace") configure("newer");
+      else clear();
+      const after = readFileSync(path, "utf8");
+      expect(JSON.parse(after).revision).not.toBe(before.revision);
+      pending.stdin!.end(
+        "synthetic-stale-inference\nsynthetic-stale-observer\n",
+      );
+      expect(await closed, failure).toBe(1);
+      expect(failure).toContain(
+        "Project Router keys changed while configuration was pending",
+      );
+      expect(readFileSync(path, "utf8")).toBe(after);
+      if (change === "replace") {
+        expect(readProjectCredentials(directory)?.inference).toBe(
+          "synthetic-newer-inference",
+        );
+      } else {
+        expect(JSON.parse(after)).toEqual({
+          revision: expect.stringMatching(/^[0-9a-f]{32}$/),
+          cleared: true,
+        });
+        expect(readProjectCredentials(directory)).toBeNull();
+      }
+      configure("fresh");
+      expect(readProjectCredentials(directory)?.inference).toBe(
+        "synthetic-fresh-inference",
+      );
+    } finally {
+      pending.kill();
+      await closed;
+    }
+  },
+);
+
 it("protects provisioning and prior launch evidence, and disables telemetry for every child", async () => {
   const root = mkdtempSync(join(tmpdir(), "console-project-launch-"));
   directories.push(root);
@@ -857,7 +996,13 @@ console.log('child waiting', process.pid);
       });
       expect(clear.status).toBe(0);
       expect(existsSync(abandonedStage)).toBe(false);
-      expect(existsSync(credentialsPath(sibling))).toBe(false);
+      expect(readProjectCredentials(sibling)).toBeNull();
+      expect(
+        JSON.parse(readFileSync(credentialsPath(sibling), "utf8")),
+      ).toEqual({
+        revision: expect.stringMatching(/^[0-9a-f]{32}$/),
+        cleared: true,
+      });
       expect(readFileSync(unrelated, "utf8")).toBe("unrelated state");
     } finally {
       if (childPid) {

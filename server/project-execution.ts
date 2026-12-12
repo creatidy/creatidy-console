@@ -23,15 +23,28 @@ export const runDirectory = (directory: string, id: string) => {
   return join(directory, `project-run-${id}`);
 };
 
-export function readProjectCredentials(directory: string) {
-  const pair = readPrivateJson(credentialsPath(directory)) as {
+function readCredentialSlot(directory: string) {
+  return readPrivateJson(credentialsPath(directory)) as {
     revision?: unknown;
+    cleared?: unknown;
     origin?: unknown;
     connection?: unknown;
     inference?: unknown;
     observer?: unknown;
   } | null;
-  if (pair === null) return null;
+}
+
+export function readProjectCredentialGeneration(directory: string) {
+  const slot = readCredentialSlot(directory);
+  if (slot === null) return null;
+  if (typeof slot.revision !== "string" || !revision.test(slot.revision))
+    throw new Error("Invalid project Router credential revision");
+  return slot.revision;
+}
+
+export function readProjectCredentials(directory: string) {
+  const pair = readCredentialSlot(directory);
+  if (pair === null || pair.cleared === true) return null;
   const {
     revision: keyRevision,
     origin,
