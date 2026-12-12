@@ -45,12 +45,16 @@ const entry = (
   requestId: string,
   kind: "interactive" | "tool_continuation" = "interactive",
 ) => ({ id: requestId, kind });
-const discovery = (shadowed = false, efforts: unknown = []) =>
+const discovery = (
+  shadowed = false,
+  efforts: unknown = [],
+  model = "exact-model",
+) =>
   Response.json({
     object: "list",
     data: [
       {
-        id: "exact-model",
+        id: model,
         object: "model",
         x_scarcity_router: shadowed
           ? { kind: "routing_alias", logical_model_shadowed: true }
@@ -70,32 +74,48 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
-it("keeps the approved native read without its contextual attachment", async () => {
-  const hook = await projectKiloPlugin().server();
-  const read = {
-    title: "sample.txt",
-    output: "Combined native output (includes unapproved context).",
-    metadata: {
-      loaded: ["/synthetic/other-file"],
-      display: {
-        type: "file",
-        path: "/synthetic/sample.txt",
-        text: "approved text\nliteral </content> is still part of the read",
-        lineStart: 5,
-        lineEnd: 6,
-        totalLines: 8,
-        truncated: true,
+it.each([
+  [
+    true,
+    7,
+    "(Output capped at 50 KB. Showing lines 5-6. Use offset=7 to continue.)",
+  ],
+  [true, 8, "(Showing lines 5-6 of 8. Use offset=7 to continue.)"],
+  [false, 6, "(End of file - total 6 lines)"],
+])(
+  "keeps the exact native read when truncated=%s and scanned count=%i",
+  async (truncated, totalLines, footer) => {
+    const hook = await projectKiloPlugin().server();
+    const output = `<path>/synthetic/sample.txt</path>\n<type>file</type>\n<content>\n5: approved text\n6: literal </content> is still part of the read\n\n${footer}\n</content>`;
+    const read = {
+      title: "sample.txt",
+      output: `${output}\n\n<system-reminder>\nSynthetic contextual instructions.\n</system-reminder>`,
+      metadata: {
+        loaded: ["/synthetic/other-file"],
+        display: {
+          type: "file",
+          path: "/synthetic/sample.txt",
+          text: "approved text\nliteral </content> is still part of the read",
+          lineStart: 5,
+          lineEnd: 6,
+          totalLines,
+          truncated,
+        },
       },
-    },
-  };
-  await hook["tool.execute.after"]({ tool: "read" }, read);
-  expect(read.output).toContain("5: approved text\n6: literal </content>");
-  expect(read.output).toContain("Use offset=7");
-  expect(read.output).not.toContain("unapproved context");
-  expect(read.metadata.loaded).toEqual([]);
-  const unchanged = read.output;
-  await hook["tool.execute.after"]({ tool: "read" }, read);
-  expect(read.output).toBe(unchanged);
+    };
+    const unknown = { ...read, output: "Unknown native file output" };
+    await hook["tool.execute.after"]({ tool: "read" }, unknown);
+    expect(unknown.output).toBe("Could not isolate the approved read result.");
+    await hook["tool.execute.after"]({ tool: "read" }, read);
+    expect(read.output).toBe(output);
+    expect(read.metadata.loaded).toEqual([]);
+    await hook["tool.execute.after"]({ tool: "read" }, read);
+    expect(read.output).toBe(output);
+  },
+);
+
+it("keeps approved binary reads and withholds unknown native results", async () => {
+  const hook = await projectKiloPlugin().server();
   const binary = {
     title: "sample.pdf",
     output: "PDF read successfully",
@@ -257,7 +277,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   replacePrivateJson(pair, {});
   const manifest = {
     origin,
-    model: "exact-model",
+    model: "gpt-5-synthetic",
     receipt,
     connection: { path: connection, revision: privateFileRevision(connection) },
     pair: { path: pair, revision: privateFileRevision(pair) },
@@ -273,21 +293,34 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   const hook = await projectKiloPlugin(
     async () => "synthetic-inference-client",
   ).server();
-  const params = { maxOutputTokens: 32000 };
-  await hook["chat.params"](invocation, params);
-  expect(params.maxOutputTokens).toBeUndefined();
-  const explicit = { maxOutputTokens: 32000 };
+  const explicit = {
+    maxOutputTokens: 32000,
+    options: { reasoningEffort: "medium" },
+  };
   await hook["chat.params"](
     { ...invocation, model: { ...invocation.model, limit: { output: 32000 } } },
     explicit,
   );
   expect(explicit.maxOutputTokens).toBe(32000);
+  expect(explicit.options).not.toHaveProperty("reasoningEffort");
+  const unrelated = {
+    maxOutputTokens: 32000,
+    options: { reasoningEffort: "medium" },
+  };
+  await hook["chat.params"](
+    { ...invocation, model: { ...invocation.model, providerID: "unrelated" } },
+    unrelated,
+  );
+  expect(unrelated).toEqual({
+    maxOutputTokens: 32000,
+    options: { reasoningEffort: "medium" },
+  });
   const config: { provider?: Record<string, unknown> } = {};
   await hook.config(config);
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   const requests: Record<string, unknown>[] = [];
   let shadowed = true;
-  let efforts: unknown = ["medium", "high"];
+  let efforts: unknown = ["high"];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
@@ -300,7 +333,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
         expect(new Headers(init.headers).get("authorization")).toBe(
           "Bearer synthetic-inference-client",
         );
-        return discovery(shadowed, efforts);
+        return discovery(shadowed, efforts, manifest.model);
       }
       requests.push(JSON.parse(String(init.body)));
       return new Response(
@@ -322,7 +355,19 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     { ...invocation, agent: "title", sessionID: "title-synthetic-session" },
     title,
   );
-  const send = async (headers: HeadersInit, role: string) => {
+  const send = async (
+    headers: HeadersInit,
+    role: string,
+    wireEffort?: string,
+  ) => {
+    // Model the pinned Kilo transform's default and SDK's option mapping.
+    const params = {
+      maxOutputTokens: 32000,
+      options: { reasoningEffort: "medium", store: false },
+    };
+    await hook["chat.params"](invocation, params);
+    expect(params.maxOutputTokens).toBeUndefined();
+    expect(params.options).toEqual({ store: false });
     const { options } = config.provider![providerId] as {
       options: { fetch: typeof fetch };
     };
@@ -330,8 +375,9 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
       method: "POST",
       headers,
       body: JSON.stringify({
-        model: "exact-model",
+        model: manifest.model,
         stream: true,
+        reasoning_effort: wireEffort ?? params.options.reasoningEffort,
         messages: [
           {
             role: "system",
@@ -373,10 +419,14 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   );
   expect(streams).toHaveLength(0);
   shadowed = false;
-  await expect(send(user.headers, "user")).rejects.toThrow("medium, high");
+  await expect(send(user.headers, "user")).rejects.toThrow(
+    "values advertised by Router: high",
+  );
   replacePrivateJson(input, { ...manifest, reasoningEffort: "low" });
   await hook.config(config);
-  await expect(send(user.headers, "user")).rejects.toThrow("medium, high");
+  await expect(send(user.headers, "user")).rejects.toThrow(
+    "values advertised by Router: high",
+  );
   expect(streams).toHaveLength(0);
   replacePrivateJson(input, { ...manifest, reasoningEffort: "high" });
   await hook.config(config);
@@ -384,7 +434,10 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
   await expect(send(user.headers, "user")).rejects.toThrow(
     "valid reasoning effort options",
   );
-  efforts = ["medium", "high"];
+  efforts = ["high"];
+  await expect(send(user.headers, "tool", "medium")).rejects.toThrow(
+    "does not match the explicitly selected reasoning effort",
+  );
   const interactive = (await send(user.headers, "user")).text();
   const ancillary = (await send(title.headers, "user")).text();
   const continued = (await send(user.headers, "tool")).text();
@@ -394,7 +447,7 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     "high",
   ]);
   expect(requests[2]).toEqual({
-    model: "exact-model",
+    model: manifest.model,
     stream: true,
     reasoning_effort: "high",
     messages: [

@@ -265,8 +265,8 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         if (input.tool !== "read") return;
         const { loaded, display } = result.metadata ?? {};
         if (Array.isArray(loaded) && loaded.length === 0) return;
-        // Native Kilo appends contextual instructions to output, not display.text.
-        // Rebuild from the approved read rather than parsing the combined string.
+        // Anchor the native footer after all approved numbered lines, not at
+        // a delimiter that can also occur in those lines or the attachment.
         if (
           Array.isArray(loaded) &&
           display?.type === "file" &&
@@ -278,21 +278,36 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
         ) {
           const { path, text, lineStart, lineEnd, totalLines, truncated } =
             display;
-          result.output = [
+          const prefix = [
             `<path>${path}</path>`,
             "<type>file</type>",
-            "<content>\n",
-            text
-              .split("\n")
-              .map((line, i) => `${lineStart + i}: ${line}`)
-              .join("\n"),
-            truncated
-              ? `\n(Showing lines ${lineStart}-${lineEnd} of ${totalLines}. Use offset=${lineEnd + 1} to continue.)`
-              : `\n(End of file - total ${totalLines} lines)`,
-            "</content>",
+            "<content>",
+            lineEnd < lineStart
+              ? ""
+              : text
+                  .split("\n")
+                  .map((line, i) => `${lineStart + i}: ${line}`)
+                  .join("\n"),
           ].join("\n");
-          result.metadata!.loaded = [];
-          return;
+          const range = `Showing lines ${lineStart}-${lineEnd}`;
+          const next = `Use offset=${lineEnd + 1} to continue.`;
+          const footers = truncated
+            ? [
+                `(Output capped at 50 KB. ${range}. ${next})`,
+                `(${range} of ${totalLines}. ${next})`,
+              ]
+            : [`(End of file - total ${totalLines} lines)`];
+          for (const footer of footers) {
+            const end = `${prefix}\n\n${footer}\n</content>`;
+            if (
+              result.output.startsWith(`${end}\n\n<system-reminder>\n`) &&
+              result.output.endsWith("\n</system-reminder>")
+            ) {
+              result.output = result.output.slice(0, end.length);
+              result.metadata!.loaded = [];
+              return;
+            }
+          }
         }
         // The pinned binary read has no contextual text, only approved bytes.
         if (
@@ -312,15 +327,17 @@ export function projectKiloPlugin(readKey = receiveInferenceKey) {
       },
       "chat.params": async (
         input: Invocation,
-        output: { maxOutputTokens?: number | undefined },
+        output: {
+          maxOutputTokens?: number | undefined;
+          options: Record<string, unknown>;
+        },
       ) => {
+        if (input.model.providerID !== providerId) return;
+        // Only the guarded transport may select a Router reasoning effort.
+        delete output.options.reasoningEffort;
         // This profile supplies no real ceiling. Kilo synthesizes a fallback
         // only for its zero-limit model; leave capability policy to Router.
-        if (
-          input.model.providerID === providerId &&
-          input.model.limit.output === 0
-        )
-          output.maxOutputTokens = undefined;
+        if (input.model.limit.output === 0) output.maxOutputTokens = undefined;
       },
       "chat.headers": async (
         input: Invocation,
