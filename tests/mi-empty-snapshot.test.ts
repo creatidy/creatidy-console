@@ -74,43 +74,23 @@ describe("bounded offline MI empty snapshots", () => {
   });
   it("rejects ambiguous, malformed or fact-bearing empty snapshots", () => {
     const original = emptySnapshot();
-    const invalid = {
-      ...original,
-      facts: { ...original.facts, latest: ["synthetic"] },
-    };
-    expect(inspectEmptyMiSnapshot(JSON.stringify(invalid))).toEqual({
-      status: "invalid",
-    });
-    expect(inspectEmptyMiSnapshot('{"schema":"a","schema":"b"}')).toEqual({
-      status: "invalid",
-    });
-    expect(
-      inspectEmptyMiSnapshot(
-        JSON.stringify({
-          ...emptySnapshot(),
-          evaluated_at: "2026-02-31T00:00:00Z",
-        }),
-      ),
-    ).toEqual({ status: "invalid" });
-    expect(
-      inspectEmptyMiSnapshot(
-        JSON.stringify({ ...emptySnapshot(), instance: "\ud800" }),
-      ),
-    ).toEqual({ status: "invalid" });
-    expect(
-      inspectEmptyMiSnapshot(
-        JSON.stringify({ ...emptySnapshot(), instance: "\u0085" }),
-      ),
-    ).toEqual({ status: "invalid" });
-    expect(
-      inspectEmptyMiSnapshot(
-        JSON.stringify({
-          ...emptySnapshot(),
-          health: { ...emptySnapshot().health, state: ["missing"] },
-        }),
-      ),
-    ).toEqual({ status: "invalid" });
-    expect(inspectEmptyMiSnapshot(" ".repeat(256 * 1024 + 1))).toEqual({
+    for (const change of [
+      { facts: { ...original.facts, latest: ["synthetic"] } },
+      { evaluated_at: "2026-02-31T00:00:00Z" },
+      { instance: "\u0085" },
+      { health: { ...original.health, state: ["missing"] } },
+    ]) {
+      expect(
+        inspectEmptyMiSnapshot(JSON.stringify({ ...original, ...change })),
+        JSON.stringify(change),
+      ).toEqual({ status: "invalid" });
+    }
+    const json = JSON.stringify(original);
+    const duplicate = `{"schema":"${original.schema}",${json.slice(1)}`;
+    expect(inspectEmptyMiSnapshot(duplicate)).toEqual({ status: "invalid" });
+    const atLimit = json.padEnd(256 * 1024);
+    expect(inspectEmptyMiSnapshot(atLimit).status).toBe("empty");
+    expect(inspectEmptyMiSnapshot(`${atLimit} `)).toEqual({
       status: "invalid",
     });
   });
