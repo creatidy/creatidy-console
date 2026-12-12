@@ -639,6 +639,13 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
 
   shadowed = false;
   efforts = ["high"];
+  const gate = () => {
+    let open!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { open, ready };
+  };
   for (const [change, error] of [
     [
       () => {
@@ -652,19 +659,19 @@ it("keeps interactive wire receipts separate from titles and checks explicit Rou
     ],
   ] as const) {
     live = config;
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const entered = gate();
+    const release = gate();
     holdDiscovery = () => {
-      entered.resolve();
-      return release.promise;
+      entered.open();
+      return release.ready;
     };
     const request = send(continuedHeaders.headers, "tool");
     const rejected = expect(request).rejects.toThrow(error);
-    await Promise.race([entered.promise, request]);
+    await Promise.race([entered.ready, request]);
     try {
       change();
     } finally {
-      release.resolve();
+      release.open();
     }
     await rejected;
     expect(requests).toHaveLength(3);
